@@ -13,7 +13,7 @@ import webbrowser
 
 import router_core as core
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 
 WELCOME_TEXT = """Добро пожаловать в OpenWrt VPN Master!
 
@@ -119,12 +119,13 @@ class OpenWrtVpnMasterApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("OpenWrt VPN Master — Установщик и Менеджер роутера")
-        self.geometry("920x690")
-        self.minsize(820, 600)
+        self.geometry("980x720")
+        self.minsize(880, 640)
         self.configure(bg="#F5F7FA")
 
         self.preflight = None
         self.wizard_nodes = []
+        self.selected_preset_keys = core.default_preset_keys()
 
         self.domains = []
         self.domains_dirty = False
@@ -156,22 +157,16 @@ class OpenWrtVpnMasterApp(tk.Tk):
     def show_welcome_dialog(self, first_run=False):
         dlg = tk.Toplevel(self)
         dlg.title("Перед началом — OpenWrt VPN Master")
-        dlg.geometry("640x430")
-        dlg.resizable(False, False)
+        dlg.geometry("700x540")
+        dlg.minsize(600, 440)
+        dlg.resizable(True, True)
         dlg.configure(bg="#F5F7FA")
         dlg.transient(self)
         dlg.grab_set()
 
-        txt = tk.Text(
-            dlg, wrap="word", font=("Segoe UI", 9), bg="#FFFFFF", fg="#1E293B",
-            relief="solid", bd=1, padx=14, pady=12
-        )
-        txt.insert("1.0", WELCOME_TEXT.strip())
-        txt.configure(state="disabled")
-        txt.pack(fill="both", expand=True, padx=14, pady=(14, 8))
-
-        foot = ttk.Frame(dlg, padding=(14, 0, 14, 12))
-        foot.pack(fill="x")
+        # Сначала упаковываем нижнюю панель, чтобы она НИКОГДА не обрезалась при любом DPI
+        foot = ttk.Frame(dlg, padding=(14, 6, 14, 14))
+        foot.pack(side="bottom", fill="x")
 
         dont_show = tk.BooleanVar(value=False)
         if first_run:
@@ -186,7 +181,21 @@ class OpenWrtVpnMasterApp(tk.Tk):
                     pass
             dlg.destroy()
 
-        ttk.Button(foot, text="Понятно, начать работу", style="Accent.TButton", command=on_close).pack(side="right", ipadx=8, ipady=3)
+        ttk.Button(foot, text="Понятно, начать работу", style="Accent.TButton", command=on_close).pack(side="right", ipadx=10, ipady=4)
+
+        body = ttk.Frame(dlg, padding=(14, 14, 14, 6))
+        body.pack(side="top", fill="both", expand=True)
+        txt = tk.Text(
+            body, wrap="word", font=("Segoe UI", 9), bg="#FFFFFF", fg="#1E293B",
+            relief="solid", bd=1, padx=14, pady=12
+        )
+        sb = ttk.Scrollbar(body, orient="vertical", command=txt.yview)
+        txt.configure(yscrollcommand=sb.set)
+        txt.insert("1.0", WELCOME_TEXT.strip())
+        txt.configure(state="disabled")
+        txt.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
         dlg.protocol("WM_DELETE_WINDOW", on_close)
 
     def show_about_dialog(self):
@@ -284,10 +293,12 @@ class OpenWrtVpnMasterApp(tk.Tk):
         ttk.Entry(conn_bar, textvariable=self.user_var, width=8).pack(side="left", padx=(4, 10))
         ttk.Label(conn_bar, text="Пароль:").pack(side="left")
         self.pass_var = tk.StringVar(value="")
-        ttk.Entry(conn_bar, textvariable=self.pass_var, width=13, show="•").pack(side="left", padx=(4, 10))
+        pass_entry = ttk.Entry(conn_bar, textvariable=self.pass_var, width=13, show="•")
+        pass_entry.pack(side="left", padx=(4, 10))
+        pass_entry.bind("<Return>", lambda _e: self.on_load_all())
         self.btn_connect_all = ttk.Button(conn_bar, text="Подключиться / Обновить", command=self.on_load_all)
         self.btn_connect_all.pack(side="left")
-        ttk.Label(conn_bar, text="(если пароль не задан — оставьте пустым)", style="Hint.TLabel").pack(side="left", padx=(8, 0))
+        ttk.Label(conn_bar, text="(или пусто)", style="Hint.TLabel").pack(side="left", padx=(6, 0))
 
         self.nb = ttk.Notebook(self)
         self.nb.pack(fill="both", expand=True, padx=14, pady=(0, 8))
@@ -395,6 +406,19 @@ class OpenWrtVpnMasterApp(tk.Tk):
         self.wiz_xhttp_combo.current(0)
         self.wiz_xhttp_combo.pack(side="left", padx=(6, 0))
 
+        # Step 4b: Thematic domain preset groups for fresh install
+        preset_row = ttk.Frame(left)
+        preset_row.pack(fill="x", pady=(0, 8))
+        ttk.Label(preset_row, text="Стартовый список сайтов:").pack(side="left")
+        ttk.Button(
+            preset_row,
+            text="Выбрать группы сервисов...",
+            command=lambda: self._open_preset_groups_dialog(mode="wizard"),
+        ).pack(side="left", padx=(6, 8))
+        self.wiz_presets_lbl = ttk.Label(preset_row, text="", style="Hint.TLabel")
+        self.wiz_presets_lbl.pack(side="left")
+        self._update_wiz_presets_label()
+
         # Action buttons
         act_row = ttk.Frame(left)
         act_row.pack(fill="x", pady=(6, 0))
@@ -491,13 +515,18 @@ class OpenWrtVpnMasterApp(tk.Tk):
         self.add_text.pack(fill="x")
 
         add_btn_row = ttk.Frame(right)
-        add_btn_row.pack(fill="x", pady=(6, 12))
+        add_btn_row.pack(fill="x", pady=(6, 6))
         ttk.Button(add_btn_row, text="Вставить из буфера", command=self.on_paste_domains).pack(
             side="left", fill="x", expand=True, padx=(0, 4)
         )
         ttk.Button(add_btn_row, text="+ Добавить в список", command=self.on_add_domains).pack(
             side="right", fill="x", expand=True, padx=(4, 0)
         )
+        ttk.Button(
+            right,
+            text="+ Выбрать из готовых наборов (YouTube, AI, соцсети...)",
+            command=lambda: self._open_preset_groups_dialog(mode="domains_tab"),
+        ).pack(fill="x", pady=(0, 10))
 
         ttk.Separator(right, orient="horizontal").pack(fill="x", pady=4)
 
@@ -727,23 +756,15 @@ class OpenWrtVpnMasterApp(tk.Tk):
     def _show_advice_dialog(self, probe):
         dlg = tk.Toplevel(self)
         dlg.title("Результат проверки роутера")
-        dlg.geometry("620x360")
+        dlg.geometry("660x420")
+        dlg.minsize(560, 340)
+        dlg.resizable(True, True)
         dlg.configure(bg="#F5F7FA")
         dlg.transient(self)
         dlg.grab_set()
 
-        ttk.Label(dlg, text=probe["title"], style="Section.TLabel", wraplength=580, padding=(14, 12, 14, 4)).pack(anchor="w")
-
-        box = tk.Text(
-            dlg, wrap="word", font=("Segoe UI", 9), bg="#FFFFFF", fg="#1E293B",
-            relief="solid", bd=1, padx=12, pady=10
-        )
-        box.insert("1.0", probe["advice"])
-        box.configure(state="disabled")
-        box.pack(fill="both", expand=True, padx=14, pady=6)
-
-        btns = ttk.Frame(dlg, padding=(14, 4, 14, 12))
-        btns.pack(fill="x")
+        btns = ttk.Frame(dlg, padding=(14, 6, 14, 14))
+        btns.pack(side="bottom", fill="x")
         if probe["kind"] in ("stock_xiaomi", "stock_other"):
             ttk.Button(
                 btns,
@@ -758,6 +779,21 @@ class OpenWrtVpnMasterApp(tk.Tk):
                 command=lambda: webbrowser.open(f"http://{host}"),
             ).pack(side="left")
         ttk.Button(btns, text="Закрыть", style="Accent.TButton", command=dlg.destroy).pack(side="right", ipadx=10)
+
+        ttk.Label(dlg, text=probe["title"], style="Section.TLabel", wraplength=620, padding=(14, 12, 14, 4)).pack(side="top", anchor="w")
+
+        body = ttk.Frame(dlg, padding=(14, 4, 14, 6))
+        body.pack(side="top", fill="both", expand=True)
+        box = tk.Text(
+            body, wrap="word", font=("Segoe UI", 9), bg="#FFFFFF", fg="#1E293B",
+            relief="solid", bd=1, padx=12, pady=10
+        )
+        sb = ttk.Scrollbar(body, orient="vertical", command=box.yview)
+        box.configure(yscrollcommand=sb.set)
+        box.insert("1.0", probe["advice"])
+        box.configure(state="disabled")
+        box.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
 
     def _on_preflight_done(self, res):
         self.preflight = res
@@ -790,9 +826,10 @@ class OpenWrtVpnMasterApp(tk.Tk):
                 nodes = core.fetch_subscription_url(url)
                 if not nodes:
                     raise RuntimeError("В подписке не найдено ни одного узла vless://")
-                self.after(0, lambda: self._on_wiz_nodes_ready(nodes, url))
+                self.after(0, lambda n=nodes, u=url: self._on_wiz_nodes_ready(n, u))
             except Exception as exc:
-                self.after(0, lambda: self._on_error("Не удалось загрузить подписку", str(exc)))
+                err_msg = str(exc)
+                self.after(0, lambda m=err_msg: self._on_error("Не удалось загрузить подписку", m))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -859,6 +896,8 @@ class OpenWrtVpnMasterApp(tk.Tk):
         def log_cb(msg):
             self.after(0, lambda m=msg: self._append_log(m))
 
+        chosen_domains = core.domains_for_preset_keys(self.selected_preset_keys)
+
         def worker():
             try:
                 res = self._client().install_full(
@@ -868,11 +907,13 @@ class OpenWrtVpnMasterApp(tk.Tk):
                     routing_mode=routing_mode,
                     xhttp_override=xhttp_override,
                     cascade_cfg=cascade_cfg,
+                    custom_domains=chosen_domains,
                     log_cb=log_cb,
                 )
-                self.after(0, lambda: self._on_install_done(res, cascade_cfg))
+                self.after(0, lambda r=res: self._on_install_done(r, cascade_cfg))
             except Exception as exc:
-                self.after(0, lambda: self._on_install_error(str(exc)))
+                err_msg = str(exc)
+                self.after(0, lambda m=err_msg: self._on_install_error(m))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -923,7 +964,8 @@ class OpenWrtVpnMasterApp(tk.Tk):
                 self._client().uninstall_vpn(log_cb=log_cb)
                 self.after(0, self._on_uninstall_done)
             except Exception as exc:
-                self.after(0, lambda: self._on_error("Ошибка отката", str(exc)))
+                err_msg = str(exc)
+                self.after(0, lambda m=err_msg: self._on_error("Ошибка отката", m))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -932,16 +974,154 @@ class OpenWrtVpnMasterApp(tk.Tk):
         self._set_busy(False, "VPN полностью удалён с роутера.")
         messagebox.showinfo("Откат выполнен", "Xray и все правила VPN удалены с роутера.\nРоутер снова работает в обычном режиме.")
 
+    # ---------------- PRESET DOMAIN GROUPS DIALOG ----------------
+    def _update_wiz_presets_label(self):
+        doms = core.domains_for_preset_keys(self.selected_preset_keys)
+        total_groups = len(core.DOMAIN_PRESET_GROUPS)
+        self.wiz_presets_lbl.configure(
+            text=f"Выбрано групп: {len(self.selected_preset_keys)} из {total_groups} ({len(doms)} доменов)"
+        )
+
+    def _open_preset_groups_dialog(self, mode="wizard"):
+        """Окно выбора тематических групп доменов (для Мастера установки или вкладки доменов)."""
+        dlg = tk.Toplevel(self)
+        dlg.title("Выбор тематических групп сервисов (VPN)")
+        dlg.geometry("680x500")
+        dlg.minsize(580, 420)
+        dlg.resizable(True, True)
+        dlg.configure(bg="#F5F7FA")
+        dlg.transient(self)
+        dlg.grab_set()
+
+        # Нижняя панель кнопок — упаковывается первой, чтобы никогда не обрезалась
+        foot = ttk.Frame(dlg, padding=(14, 8, 14, 14))
+        foot.pack(side="bottom", fill="x")
+
+        summary_var = tk.StringVar(value="")
+        ttk.Label(foot, textvariable=summary_var, style="Section.TLabel").pack(side="left")
+
+        group_vars = {}
+        init_keys = set(self.selected_preset_keys if mode == "wizard" else core.default_preset_keys())
+
+        def refresh_summary():
+            sel_keys = [k for k, v in group_vars.items() if v.get()]
+            doms = core.domains_for_preset_keys(sel_keys)
+            summary_var.set(f"Выбрано групп: {len(sel_keys)} ({len(doms)} доменов)")
+
+        def set_all(flag):
+            for v in group_vars.values():
+                v.set(flag)
+            refresh_summary()
+
+        def set_default():
+            defs = set(core.default_preset_keys())
+            for k, v in group_vars.items():
+                v.set(k in defs)
+            refresh_summary()
+
+        def apply_choice():
+            sel_keys = [k for k, v in group_vars.items() if v.get()]
+            if mode == "wizard":
+                if not sel_keys:
+                    messagebox.showwarning("Ничего не выбрано", "Выберите хотя бы одну группу сервисов.", parent=dlg)
+                    return
+                self.selected_preset_keys = sel_keys
+                self._update_wiz_presets_label()
+                dlg.destroy()
+            else:
+                if not sel_keys:
+                    messagebox.showwarning("Ничего не выбрано", "Отметьте хотя бы одну группу сервисов.", parent=dlg)
+                    return
+                chosen = core.domains_for_preset_keys(sel_keys)
+                prot = self._protected_hosts()
+                existing = set(self.domains)
+                added = 0
+                for d in chosen:
+                    nd, err = core.normalize_domain(d, protected_hosts=prot)
+                    if not err and nd not in existing:
+                        existing.add(nd)
+                        added += 1
+                self.domains = sorted(existing)
+                if added > 0:
+                    self.domains_dirty = True
+                self._refresh_domains_listbox()
+                dlg.destroy()
+                self.status_var.set(
+                    f"Добавлено из наборов: {added} новых доменов (всего {len(self.domains)}). "
+                    "Нажмите «Сохранить и применить домены на роутере»."
+                )
+
+        btn_txt = "Сохранить выбор" if mode == "wizard" else "Добавить выбранные в список"
+        ttk.Button(foot, text="Отмена", command=dlg.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(foot, text=btn_txt, style="Accent.TButton", command=apply_choice).pack(side="right", ipadx=8, ipady=3)
+
+        # Заголовок и быстрые кнопки
+        head = ttk.Frame(dlg, padding=(14, 12, 14, 6))
+        head.pack(side="top", fill="x")
+        intro = (
+            "Отметьте категории сервисов, которые должны открываться через VPN в режиме «Выборочно»:"
+            if mode == "wizard"
+            else "Отметьте категории сервисов для добавления в ваш список доменов (дубликаты пропустятся автоматически):"
+        )
+        ttk.Label(head, text=intro, style="Section.TLabel", wraplength=640).pack(anchor="w")
+        qbar = ttk.Frame(head)
+        qbar.pack(fill="x", pady=(6, 0))
+        ttk.Button(qbar, text="Выбрать все", command=lambda: set_all(True)).pack(side="left", padx=(0, 6))
+        ttk.Button(qbar, text="Рекомендуемые", command=set_default).pack(side="left", padx=(0, 6))
+        ttk.Button(qbar, text="Снять все", command=lambda: set_all(False)).pack(side="left")
+
+        # Прокручиваемый список карточек-групп
+        outer = ttk.Frame(dlg, padding=(14, 4, 14, 4))
+        outer.pack(side="top", fill="both", expand=True)
+        canvas = tk.Canvas(outer, bg="#FFFFFF", highlightthickness=1, highlightbackground="#CBD5E1")
+        vsb = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+        inner = ttk.Frame(canvas, padding=10)
+        inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas_win = canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(canvas_win, width=e.width))
+        canvas.configure(yscrollcommand=vsb.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+
+        for g in core.DOMAIN_PRESET_GROUPS:
+            var = tk.BooleanVar(value=(g["key"] in init_keys))
+            group_vars[g["key"]] = var
+            card = ttk.Frame(inner, padding=(6, 6, 6, 8))
+            card.pack(fill="x", anchor="w")
+            ttk.Checkbutton(
+                card,
+                text=f"{g['title']} ({len(g['domains'])} доменов)",
+                variable=var,
+                command=refresh_summary,
+            ).pack(anchor="w")
+            ttk.Label(
+                card,
+                text=f"    {g['desc']}",
+                style="Hint.TLabel",
+                wraplength=600,
+                justify="left",
+            ).pack(anchor="w")
+            ttk.Separator(inner, orient="horizontal").pack(fill="x", pady=(2, 2))
+
+        refresh_summary()
+
     # ---------------- LOAD ALL (MANAGER TABS) ----------------
     def on_load_all(self):
-        self._set_busy(True, "Загружаю текущие домены и профиль VPN с роутера...")
+        host = self.host_var.get().strip()
+        self._set_busy(True, f"Подключаюсь к {host} и загружаю домены/профиль VPN...")
 
         def worker():
             try:
                 domains, cfg, meta, mode = self._client().load_all()
-                self.after(0, lambda: self._on_loaded_all(domains, cfg, meta, mode))
+                self.after(0, lambda d=domains, c=cfg, mt=meta, md=mode: self._on_loaded_all(d, c, mt, md))
             except Exception as exc:
-                self.after(0, lambda: self._on_error("Не удалось подключиться к роутеру", str(exc)))
+                err_msg = str(exc)
+                err_name = type(exc).__name__
+                if "Authentication" in err_name or "Authentication" in err_msg:
+                    self.after(0, lambda m=err_msg: self._on_preflight_auth_error(host, m))
+                else:
+                    probe = core.probe_router_web(host)
+                    self.after(0, lambda m=err_msg, p=probe: self._on_preflight_no_ssh(host, m, p))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -965,10 +1145,22 @@ class OpenWrtVpnMasterApp(tk.Tk):
         self._refresh_domains_listbox()
         self._refresh_locations_tree()
         mode_labels = {"selective": "Выборочно", "all_except_ru": "Весь зарубежный", "all": "100% весь трафик"}
-        self._set_busy(
-            False,
-            f"Подключено к {self.host_var.get()}: доменов — {len(domains)}, локаций — {len(nodes)}, режим — {mode_labels.get(mode, mode)}.",
-        )
+        if not domains and not nodes:
+            status_txt = (
+                f"Подключено к {self.host_var.get()}: VPN ещё не установлен. "
+                "Перейдите в «Мастер установки» или нажмите «+ Выбрать из готовых наборов»."
+            )
+        elif not domains:
+            status_txt = (
+                f"Подключено к {self.host_var.get()}: список доменов пуст — "
+                "нажмите «+ Выбрать из готовых наборов» на вкладке доменов."
+            )
+        else:
+            status_txt = (
+                f"Подключено к {self.host_var.get()}: доменов — {len(domains)}, "
+                f"локаций — {len(nodes)}, режим — {mode_labels.get(mode, mode)}."
+            )
+        self._set_busy(False, status_txt)
 
     # ---------------- DOMAINS TAB ----------------
     def _refresh_domains_listbox(self):
@@ -1056,7 +1248,8 @@ class OpenWrtVpnMasterApp(tk.Tk):
                 out = self._client().save_domains_and_apply(self.domains)
                 self.after(0, lambda: self._on_saved_domains(out))
             except Exception as exc:
-                self.after(0, lambda: self._on_error("Ошибка сохранения доменов", str(exc)))
+                err_msg = str(exc)
+                self.after(0, lambda m=err_msg: self._on_error("Ошибка сохранения доменов", m))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1094,9 +1287,10 @@ class OpenWrtVpnMasterApp(tk.Tk):
                     res = f"➡ {dom} → НАПРЯМУЮ ({ip})"
                 else:
                     res = f"⚠ {dom} → нет ответа DNS"
-                self.after(0, lambda: self.check_res_lbl.configure(text=res))
+                self.after(0, lambda r=res: self.check_res_lbl.configure(text=r))
             except Exception as exc:
-                self.after(0, lambda: self.check_res_lbl.configure(text=f"Ошибка: {exc}"))
+                err_msg = str(exc)
+                self.after(0, lambda m=err_msg: self.check_res_lbl.configure(text=f"Ошибка: {m}"))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1135,9 +1329,10 @@ class OpenWrtVpnMasterApp(tk.Tk):
                 nodes = core.fetch_subscription_url(url)
                 if not nodes:
                     raise RuntimeError("В подписке не найдено ни одного узла vless://")
-                self.after(0, lambda: self._on_profile_loaded(nodes, f"Загружено локаций: {len(nodes)}"))
+                self.after(0, lambda n=nodes: self._on_profile_loaded(n, f"Загружено локаций: {len(n)}"))
             except Exception as exc:
-                self.after(0, lambda: self._on_error("Не удалось загрузить подписку", str(exc)))
+                err_msg = str(exc)
+                self.after(0, lambda m=err_msg: self._on_error("Не удалось загрузить подписку", m))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1234,9 +1429,10 @@ class OpenWrtVpnMasterApp(tk.Tk):
                 self._client().apply_xray_profile(new_cfg, new_meta)
                 self.xray_cfg = new_cfg
                 self.profile_meta = new_meta
-                self.after(0, lambda: self._on_profile_applied(loc_name))
+                self.after(0, lambda ln=loc_name: self._on_profile_applied(ln))
             except Exception as exc:
-                self.after(0, lambda: self._on_error("Не удалось применить профиль", str(exc)))
+                err_msg = str(exc)
+                self.after(0, lambda m=err_msg: self._on_error("Не удалось применить профиль", m))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1253,9 +1449,11 @@ class OpenWrtVpnMasterApp(tk.Tk):
             try:
                 info = self._client().check_vpn_exit_ip()
                 txt = f"✅ IP: {info.get('ip', '?')}\nСтрана: {info.get('country', '?')} ({info.get('city', '?')})\nПровайдер: {info.get('org', '?')}"
-                self.after(0, lambda: self._on_exit_checked(txt, f"Выход VPN: {info.get('ip')} ({info.get('city')}, {info.get('country')})"))
+                st_txt = f"Выход VPN: {info.get('ip')} ({info.get('city')}, {info.get('country')})"
+                self.after(0, lambda t=txt, s=st_txt: self._on_exit_checked(t, s))
             except Exception as exc:
-                self.after(0, lambda: self._on_exit_checked(f"⚠ Ошибка:\n{exc}", "Не удалось проверить выходной IP"))
+                err_msg = str(exc)
+                self.after(0, lambda m=err_msg: self._on_exit_checked(f"⚠ Ошибка:\n{m}", "Не удалось проверить выходной IP"))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1285,9 +1483,11 @@ class OpenWrtVpnMasterApp(tk.Tk):
         def worker():
             try:
                 out = self._client().save_routing_mode(chosen)
-                self.after(0, lambda: self._on_mode_applied(chosen, labels.get(chosen, chosen), out))
+                lbl = labels.get(chosen, chosen)
+                self.after(0, lambda c=chosen, l=lbl, o=out: self._on_mode_applied(c, l, o))
             except Exception as exc:
-                self.after(0, lambda: self._on_error("Не удалось переключить режим", str(exc)))
+                err_msg = str(exc)
+                self.after(0, lambda m=err_msg: self._on_error("Не удалось переключить режим", m))
 
         threading.Thread(target=worker, daemon=True).start()
 

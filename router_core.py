@@ -2024,6 +2024,7 @@ def diagnose_pc_dns_vpn(router_host: str, test_domain: str = "youtube.com") -> d
     """Проверяет локальные настройки Windows: активные VPN/TUN, прокси, DNS адаптера и FakeDNS-резолв."""
     checks = []
     adapter_name = ""
+    adapter_index = 0
     needs_dns_reset = False
     has_local_vpn = False
 
@@ -2032,17 +2033,26 @@ def diagnose_pc_dns_vpn(router_host: str, test_domain: str = "youtube.com") -> d
 
     if os.name == "nt":
         ps_cmd = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "$OutputEncoding = [System.Text.Encoding]::UTF8; "
             "$ErrorActionPreference='SilentlyContinue'; "
-            "$vpn = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and ($_.Name -match 'tun|tap|wintun|wireguard|amnezia|sing|neko|openvpn|xray|v2ray|warp|vpn' -or $_.InterfaceDescription -match 'tun|tap|wintun|wireguard|amnezia|sing|neko|openvpn|warp') } | ForEach-Object { $_.Name + ' (' + $_.InterfaceDescription + ')' }); "
+            "$defIfs = @(Get-NetRoute -AddressFamily IPv4 | Where-Object { $_.DestinationPrefix -in @('0.0.0.0/0','0.0.0.0/1','128.0.0.0/1') } | Select-Object -ExpandProperty InterfaceIndex -Unique); "
+            "$vpn = @(Get-NetAdapter | Where-Object { "
+            "  $_.Status -eq 'Up' -and "
+            "  -not ($_.Name -match 'radmin|hamachi|zerotier|virtualbox|vmware|hyper-v' -or $_.InterfaceDescription -match 'radmin|famatech|hamachi|zerotier|virtualbox|vmware|hyper-v') -and "
+            "  ($_.ifIndex -in $defIfs) -and "
+            "  ($_.Name -match 'tun|tap|wintun|wireguard|amnezia|sing|neko|openvpn|xray|v2ray|warp|vpn' -or $_.InterfaceDescription -match 'tun|tap|wintun|wireguard|amnezia|sing|neko|openvpn|warp') "
+            "} | ForEach-Object { $_.Name + ' (' + $_.InterfaceDescription + ')' }); "
             "$ips = @(Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -like '" + subnet_prefix + "*' }); "
-            "$ifAlias = if ($ips.Count -gt 0) { $ips[0].InterfaceAlias } else { '' }; "
+            "$ifAlias = if ($ips.Count -gt 0) { [string]$ips[0].InterfaceAlias } else { '' }; "
+            "$ifIdx = if ($ips.Count -gt 0) { [int]$ips[0].InterfaceIndex } else { 0 }; "
             "$dns4 = @(); $dns6 = @(); "
-            "if ($ifAlias) { "
-            "  $dns4 = @((Get-DnsClientServerAddress -InterfaceAlias $ifAlias -AddressFamily IPv4).ServerAddresses); "
-            "  $dns6 = @((Get-DnsClientServerAddress -InterfaceAlias $ifAlias -AddressFamily IPv6).ServerAddresses); "
+            "if ($ifIdx -gt 0) { "
+            "  $dns4 = @((Get-DnsClientServerAddress -InterfaceIndex $ifIdx -AddressFamily IPv4).ServerAddresses); "
+            "  $dns6 = @((Get-DnsClientServerAddress -InterfaceIndex $ifIdx -AddressFamily IPv6).ServerAddresses); "
             "}; "
             "$reg = Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'; "
-            "$obj = [PSCustomObject]@{ vpn=$vpn; adapter=$ifAlias; dns4=$dns4; dns6=$dns6; proxy_en=[int]$reg.ProxyEnable; proxy_srv=[string]$reg.ProxyServer }; "
+            "$obj = [PSCustomObject]@{ vpn=$vpn; adapter=$ifAlias; ifIndex=$ifIdx; dns4=$dns4; dns6=$dns6; proxy_en=[int]$reg.ProxyEnable; proxy_srv=[string]$reg.ProxyServer }; "
             "$obj | ConvertTo-Json -Compress"
         )
         try:
@@ -2084,6 +2094,10 @@ def diagnose_pc_dns_vpn(router_host: str, test_domain: str = "youtube.com") -> d
             checks.append(("ok", "ПК: конфликтующих локальных VPN / прокси не найдено", "Трафик ПК идёт напрямую через роутер."))
 
         adapter_name = info.get("adapter") or ""
+        try:
+            adapter_index = int(info.get("ifIndex") or 0)
+        except Exception:
+            adapter_index = 0
         dns4 = info.get("dns4") or []
         dns6 = info.get("dns6") or []
         if isinstance(dns4, str):
@@ -2091,11 +2105,11 @@ def diagnose_pc_dns_vpn(router_host: str, test_domain: str = "youtube.com") -> d
         if isinstance(dns6, str):
             dns6 = [dns6] if dns6 else []
 
-        if adapter_name:
-            # Нормально, если IPv4 DNS == [router_host] и нет сторонних DNS / IPv6 DNS
+        if adapter_name or adapter_index > 0:
+            disp_name = adapter_name or f"Интерфейс #{adapter_index}"
             foreign_v4 = [d for d in dns4 if d and d != router_host]
             if not foreign_v4 and not dns6 and router_host in dns4:
-                checks.append(("ok", f"ПК: DNS адаптера «{adapter_name}» настроен правильно", f"DNS IPv4: {', '.join(dns4)} (указывает на роутер)."))
+                checks.append(("ok", f"ПК: DNS адаптера «{disp_name}» настроен правильно", f"DNS IPv4: {', '.join(dns4)} (указывает на роутер)."))
             else:
                 needs_dns_reset = True
                 details = []
@@ -2106,7 +2120,7 @@ def diagnose_pc_dns_vpn(router_host: str, test_domain: str = "youtube.com") -> d
                 checks.append(
                     (
                         "warn",
-                        f"ПК: на адаптере «{adapter_name}» заданы сторонние или IPv6 DNS",
+                        f"ПК: на адаптере «{disp_name}» заданы сторонние или IPv6 DNS",
                         ("; ".join(details) or "DNS не указывает на роутер")
                         + f". Рекомендуется сбросить DNS Windows на автоматическое получение от роутера ({router_host}).",
                     )
@@ -2144,23 +2158,29 @@ def diagnose_pc_dns_vpn(router_host: str, test_domain: str = "youtube.com") -> d
     return {
         "checks": checks,
         "adapter_name": adapter_name,
+        "adapter_index": adapter_index,
         "needs_dns_reset": needs_dns_reset,
         "has_local_vpn": has_local_vpn,
     }
 
 
-def reset_windows_adapter_dns_dhcp(adapter_name: str):
+def reset_windows_adapter_dns_dhcp(adapter_name: str, adapter_index: int = 0):
     """Сбрасывает IPv4 и IPv6 DNS адаптера Windows на авто (от роутера) с запросом прав администратора (UAC)."""
     if os.name != "nt":
         raise RuntimeError("Функция доступна только на Windows.")
-    if not adapter_name:
-        raise ValueError("Не указано имя сетевого адаптера Windows.")
-    safe_name = adapter_name.replace("'", "''")
-    inner = (
-        f"Set-DnsClientServerAddress -InterfaceAlias '{safe_name}' -ResetServerAddresses; "
-        "Clear-DnsClientCache"
-    )
-    # Кодируем в UTF-16LE base64, чтобы кириллические имена адаптеров («Беспроводная сеть») передавались без искажений
+    if adapter_index and int(adapter_index) > 0:
+        inner = (
+            f"Set-DnsClientServerAddress -InterfaceIndex {int(adapter_index)} -ResetServerAddresses; "
+            "Clear-DnsClientCache"
+        )
+    elif adapter_name:
+        safe_name = adapter_name.replace("'", "''")
+        inner = (
+            f"Set-DnsClientServerAddress -InterfaceAlias '{safe_name}' -ResetServerAddresses; "
+            "Clear-DnsClientCache"
+        )
+    else:
+        raise ValueError("Не указан сетевой адаптер Windows.")
     enc_cmd = base64.b64encode(inner.encode("utf-16le")).decode("ascii")
     ps = (
         "Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden "

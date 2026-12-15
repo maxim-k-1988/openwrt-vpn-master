@@ -13,7 +13,7 @@ import webbrowser
 
 import router_core as core
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 
 WELCOME_TEXT = """Добро пожаловать в OpenWrt VPN Master!
 
@@ -932,7 +932,7 @@ class OpenWrtVpnMasterApp(tk.Tk):
         dlg.transient(self)
         dlg.grab_set()
 
-        state = {"adapter": "", "busy": False}
+        state = {"adapter": "", "if_index": 0, "busy": False}
 
         # Нижняя панель кнопок — упаковывается первой, чтобы никогда не обрезалась
         foot = ttk.Frame(dlg, padding=(14, 8, 14, 14))
@@ -978,7 +978,7 @@ class OpenWrtVpnMasterApp(tk.Tk):
         btn_run = ttk.Button(ctrl, text="Проверить снова", style="Accent.TButton")
         btn_run.pack(side="left")
         diag_status = tk.StringVar(value="Выполняю диагностику...")
-        ttk.Label(ctrl, textvariable=diag_status, style="Hint.TLabel").pack(side="left", padx=(12, 0))
+        ttk.Label(head, textvariable=diag_status, style="Hint.TLabel", wraplength=710).pack(anchor="w", pady=(6, 0))
 
         # Поле отчёта со скроллбаром и цветовыми тегами
         body = ttk.Frame(dlg, padding=(14, 4, 14, 4))
@@ -1005,7 +1005,9 @@ class OpenWrtVpnMasterApp(tk.Tk):
             if busy:
                 btn_reset_win_dns.configure(state="disabled")
             else:
-                btn_reset_win_dns.configure(state="normal" if state["adapter"] else "disabled")
+                btn_reset_win_dns.configure(
+                    state="normal" if (state["adapter"] or state["if_index"] > 0) else "disabled"
+                )
             diag_status.set(msg)
 
         def write_report(pc_res, router_res, router_err):
@@ -1042,6 +1044,7 @@ class OpenWrtVpnMasterApp(tk.Tk):
             out_box.configure(state="disabled")
 
             state["adapter"] = pc_res.get("adapter_name", "")
+            state["if_index"] = int(pc_res.get("adapter_index") or 0)
             has_issues = any(
                 lvl in ("err", "warn")
                 for lvl, _, _ in (pc_res.get("checks", []) + (router_res.get("checks", []) if router_res else []))
@@ -1104,22 +1107,24 @@ class OpenWrtVpnMasterApp(tk.Tk):
 
         def do_reset_win_dns():
             adapter = state.get("adapter", "")
-            if not adapter:
+            if_idx = int(state.get("if_index") or 0)
+            if not adapter and if_idx <= 0:
                 return
+            disp = adapter or f"Интерфейс #{if_idx}"
             ok = messagebox.askyesno(
                 "Сбросить DNS Windows на авто?",
-                f"Сбросить вручную заданные IPv4/IPv6 DNS на адаптере «{adapter}»,\n"
+                f"Сбросить вручную заданные IPv4/IPv6 DNS на адаптере «{disp}»,\n"
                 f"чтобы Windows автоматически получала DNS от роутера ({self.host_var.get().strip()})?\n\n"
                 "Windows запросит подтверждение прав администратора (UAC).",
                 parent=dlg,
             )
             if not ok:
                 return
-            set_diag_busy(True, f"Сбрасываю DNS адаптера «{adapter}» на авто...")
+            set_diag_busy(True, f"Сбрасываю DNS адаптера «{disp}» на авто...")
 
             def worker():
                 try:
-                    core.reset_windows_adapter_dns_dhcp(adapter)
+                    core.reset_windows_adapter_dns_dhcp(adapter, if_idx)
                     self.after(0, on_win_dns_ok)
                 except Exception as exc:
                     err_msg = str(exc)

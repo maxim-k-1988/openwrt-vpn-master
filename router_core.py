@@ -473,7 +473,36 @@ def is_private_ipv4(s: str) -> bool:
 
 
 def detect_default_gateway():
-    """Автоматически определяет локальный IP шлюза (роутера) на Windows, игнорируя VPN-туннели."""
+    """Быстро (~30 мс) определяет локальный IP шлюза (роутера) на Windows, игнорируя VPN-туннели."""
+    # 1. Быстрый путь через нативный route.exe (~0.03 сек, без запуска PowerShell!)
+    if os.name == "nt":
+        try:
+            out = subprocess.run(
+                ["route", "print", "-4", "0.0.0.0"],
+                capture_output=True,
+                timeout=3,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ).stdout.decode("utf-8", errors="ignore")
+            candidates = []
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) >= 5 and parts[0] == "0.0.0.0" and parts[1] == "0.0.0.0":
+                    gw = parts[2]
+                    if is_private_ipv4(gw) and not gw.startswith("172.19."):
+                        try:
+                            metric = int(parts[4])
+                        except Exception:
+                            metric = 999
+                        # Приоритет обычным домашним сетям 192.168.x.x
+                        prio = 0 if gw.startswith("192.168.") else 1
+                        candidates.append((prio, metric, gw))
+            if candidates:
+                candidates.sort()
+                return candidates[0][2]
+        except Exception:
+            pass
+
+    # 2. Резервный путь через PowerShell
     try:
         cmd = (
             "Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | "

@@ -3,6 +3,21 @@
 OpenWrt VPN Master — безопасный установщик и менеджер VPN (Xray VLESS) для роутеров OpenWrt 22.03+.
 """
 
+try:
+    import pyi_splash
+except Exception:
+    pyi_splash = None
+
+
+def _splash_status(msg: str):
+    if pyi_splash is not None:
+        try:
+            pyi_splash.update_text(msg)
+        except Exception:
+            pass
+
+
+_splash_status("Загрузка библиотек интерфейса...")
 import json
 import os
 import re
@@ -11,9 +26,10 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 import webbrowser
 
+_splash_status("Загрузка модулей сети и SSH...")
 import router_core as core
 
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.2"
 
 WELCOME_TEXT = """Добро пожаловать в OpenWrt VPN Master!
 
@@ -140,9 +156,12 @@ class OpenWrtVpnMasterApp(tk.Tk):
         self._pass_visible = False
 
         self._setup_style()
+        _splash_status("Построение интерфейса...")
         self._build_ui()
         self._load_saved_credentials()
         self._bind_clipboard_shortcuts()
+        if not self.remember_var.get():
+            self.after(50, lambda: self.on_detect_gateway(silent=True))
         self.after(150, self._startup_sequence)
 
     def _prefs_path(self):
@@ -325,18 +344,20 @@ class OpenWrtVpnMasterApp(tk.Tk):
         self.pass_entry.configure(show="" if self._pass_visible else "•")
         self.btn_eye.configure(text="🙈" if self._pass_visible else "👁")
 
-    def on_detect_gateway(self):
-        self.status_var.set("Определяю IP текущего роутера...")
+    def on_detect_gateway(self, silent=False):
+        if not silent:
+            self.status_var.set("Определяю IP текущего роутера...")
 
         def worker():
             gw = core.detect_default_gateway()
-            self.after(0, lambda: self._on_gw_detected(gw))
+            self.after(0, lambda g=gw, s=silent: self._on_gw_detected(g, s))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_gw_detected(self, gw):
+    def _on_gw_detected(self, gw, silent=False):
         self.host_var.set(gw)
-        self.status_var.set(f"Определён IP текущего шлюза (роутера): {gw}. Нажмите «1. Проверить роутер».")
+        if not silent:
+            self.status_var.set(f"Определён IP текущего шлюза (роутера): {gw}. Нажмите «1. Проверить роутер».")
 
     def _setup_style(self):
         style = ttk.Style(self)
@@ -411,7 +432,7 @@ class OpenWrtVpnMasterApp(tk.Tk):
         conn_bar = ttk.Frame(self, padding=(14, 0, 14, 6))
         conn_bar.pack(fill="x")
         ttk.Label(conn_bar, text="IP:").pack(side="left")
-        self.host_var = tk.StringVar(value=core.detect_default_gateway())
+        self.host_var = tk.StringVar(value="192.168.1.1")
         ttk.Entry(conn_bar, textvariable=self.host_var, width=15).pack(side="left", padx=(4, 4))
         ttk.Button(conn_bar, text="Найти IP", command=self.on_detect_gateway).pack(side="left", padx=(0, 10))
         ttk.Label(conn_bar, text="Логин:").pack(side="left")
@@ -2141,5 +2162,13 @@ class OpenWrtVpnMasterApp(tk.Tk):
 
 
 if __name__ == "__main__":
+    _splash_status("Запуск главного окна...")
     app = OpenWrtVpnMasterApp()
+    app.update_idletasks()
+    if pyi_splash is not None:
+        try:
+            pyi_splash.close()
+        except Exception:
+            pass
+    app.lift()
     app.mainloop()

@@ -1739,6 +1739,131 @@ start_service() {{
         finally:
             client.close()
 
+    def diagnose_router_dns_vpn(self, test_domain: str = "youtube.com") -> dict:
+        """Комплексная диагностика DNS, Xray, времени, dnsmasq и nftables на роутере (только чтение)."""
+        safe_dom = test_domain if re.match(r"^[A-Za-z0-9.-]+$", test_domain or "") else "youtube.com"
+        cmd = (
+            "echo XRAY_PID=$(pidof xray 2>/dev/null || true); "
+            "echo YEAR=$(date -u +%Y 2>/dev/null || echo 1970); "
+            "echo UTC_NOW=$(date -u '+%Y-%m-%d %H:%M' 2>/dev/null || true); "
+            "echo REBIND=$(uci -q get dhcp.@dnsmasq[0].rebind_protection || echo 1); "
+            "echo CONFDIR=$(uci -q get dhcp.@dnsmasq[0].confdir || true); "
+            "echo IPV6_RA=$(uci -q get dhcp.lan.ra || echo server); "
+            f"echo MODE=$(cat '{REMOTE_MODE_FILE}' 2>/dev/null || echo selective); "
+            f"echo DOM_CNT=$(grep -Evc '^\\s*(#|$)' '{REMOTE_DOMAINS_FILE}' 2>/dev/null || echo 0); "
+            "echo NFT_DNS=$(nft list ruleset 2>/dev/null | grep -c 'dport 53 redirect' || true); "
+            "echo NFT_QUIC=$(nft list ruleset 2>/dev/null | grep -c 'dport 443 reject' || true); "
+            f"echo ROUTER_DNS=$(nslookup '{safe_dom}' 127.0.0.1 2>/dev/null | awk '/^Address:/{{a=$2}} END{{print a}}'); "
+            "echo EXIT_JSON=$(http_proxy=http://127.0.0.1:10809 uclient-fetch -T 8 -qO- http://ipinfo.io/json 2>/dev/null | tr -d '\\r\\n' || true)"
+        )
+        client = self._connect()
+        try:
+            _, out, _ = self._exec(client, cmd, timeout=25)
+        finally:
+            client.close()
+
+        kv = {}
+        for line in out.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                kv[k.strip()] = v.strip()
+
+        checks = []
+        needs_repair = False
+
+        # 1. Xray process
+        if kv.get("XRAY_PID"):
+            checks.append(("ok", "Роутер: служба Xray запущена", f"PID: {kv['XRAY_PID']}"))
+        else:
+            needs_repair = True
+            checks.append(("err", "Роутер: служба Xray НЕ запущена", "Трафик VPN не работает. Нажмите «Починить на роутере»."))
+
+        # 2. Router clock (TLS)
+        try:
+            yr = int(kv.get("YEAR") or "1970")
+        except Exception:
+            yr = 1970
+        if yr >= 2025:
+            checks.append(("ok", "Роутер: системное время корректно", f"UTC: {kv.get('UTC_NOW', '?')}"))
+        else:
+            needs_repair = True
+            checks.append(("err", f"Роутер: сбиты часы ({kv.get('UTC_NOW', yr)})", "При неверном времени TLS-подключение к VPN-серверу блокируется."))
+
+        # 3. dnsmasq rebind_protection + confdir
+        rebind = kv.get("REBIND", "1")
+        confdir = kv.get("CONFDIR", "")
+        if rebind == "0" and confdir == "/etc/dnsmasq.d":
+            checks.append(("ok", "Роутер: dnsmasq настроен правильно", f"rebind_protection=0, confdir={confdir}, режим={kv.get('MODE')}, доменов={kv.get('DOM_CNT')}"))
+        else:
+            needs_repair = True
+            checks.append(("err", "Роутер: ошибка настроек dnsmasq", f"rebind_protection={rebind} (нужно 0), confdir={confdir or 'пусто'} (нужно /etc/dnsmasq.d)."))
+
+        # 4. nftables DNS Hijack & QUIC/DoH guard
+        nft_dns = int(kv.get("NFT_DNS") or "0")
+        nft_quic = int(kv.get("NFT_QUIC") or "0")
+        if nft_dns >= 1 and nft_quic >= 1:
+            checks.append(("ok", "Роутер: перехват DNS (53) и защита от QUIC/DoH активны", f"nftables: DNS Hijack={nft_dns}, QUIC/DoH блоки={nft_quic}"))
+        else:
+            needs_repair = True
+            checks.append(("warn", "Роутер: неполные правила nftables", f"DNS Hijack={nft_dns}, QUIC/DoH={nft_quic}. Рекомендуется нажать «Починить на роутере»."))
+
+        # 5. IPv6 RA disabled
+        ipv6_ra = kv.get("IPV6_RA", "")
+        if ipv6_ra == "disabled":
+            checks.append(("ok", "Роутер: IPv6 RA на LAN выключен", "IPv6 не обходит FakeDNS роутера."))
+        else:
+            needs_repair = True
+            checks.append(("warn", f"Роутер: IPv6 RA активен ({ipv6_ra})", "Устройства могут уходить в обход VPN по IPv6. Починка отключит IPv6 RA на LAN."))
+
+        # 6. Router FakeDNS test
+        r_ip = kv.get("ROUTER_DNS", "")
+        if r_ip.startswith(("198.18.", "198.19.")):
+            checks.append(("ok", f"Роутер: FakeDNS для {safe_dom} работает", f"Ответ dnsmasq роутера: {r_ip} (идёт в VPN)"))
+        else:
+            needs_repair = True
+            checks.append(("err", f"Роутер: {safe_dom} НЕ попал в FakeDNS", f"Ответ роутера: {r_ip or 'пусто'}. Проверьте список доменов или нажмите починку."))
+
+        # 7. Tunnel exit IP check
+        exit_raw = kv.get("EXIT_JSON", "")
+        if exit_raw.startswith("{"):
+            try:
+                j = json.loads(exit_raw)
+                checks.append(("ok", "Роутер: выход в интернет через VPN работает", f"IP: {j.get('ip')} ({j.get('city', '?')}, {j.get('country', '?')} — {j.get('org', '?')})"))
+            except Exception:
+                checks.append(("warn", "Роутер: не удалось разобрать ответ ipinfo.io", exit_raw[:120]))
+        else:
+            needs_repair = True
+            checks.append(("err", "Роутер: нет ответа через VPN-туннель (ipinfo.io)", "Проверьте активность подписки VPN, выбранную страну или нажмите «Починить на роутере»."))
+
+        return {"checks": checks, "needs_repair": needs_repair, "raw": kv}
+
+    def repair_router_dns_vpn(self) -> str:
+        """Автоматическая починка DNS, часов, dnsmasq, nftables (DNS Hijack + QUIC/DoH) и Xray на роутере."""
+        now_utc = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+        client = self._connect()
+        try:
+            # Обновляем скрипт применения правил до актуальной версии с DNS Hijack + QUIC/DoH защитой
+            self._put_bytes(client, UNIVERSAL_APPLY_SCRIPT.encode("utf-8"), REMOTE_APPLY_SCRIPT)
+            cmd = (
+                f"chmod +x '{REMOTE_APPLY_SCRIPT}' && "
+                f"date -u -s '{now_utc}' >/dev/null 2>&1 || true; "
+                "uci set dhcp.@dnsmasq[0].rebind_protection='0' && "
+                "uci set dhcp.@dnsmasq[0].confdir='/etc/dnsmasq.d' && "
+                "uci set dhcp.lan.ra='disabled' 2>/dev/null || true; "
+                "uci set dhcp.lan.dhcpv6='disabled' 2>/dev/null || true; "
+                "uci commit dhcp && "
+                f"'{REMOTE_XRAY_INIT}' enable 2>/dev/null || true; "
+                f"'{REMOTE_XRAY_INIT}' restart && "
+                f"'{REMOTE_APPLY_SCRIPT}' && sync"
+            )
+            rc, out, err = self._exec(client, cmd, timeout=45)
+            if rc != 0:
+                raise RuntimeError(f"Ошибка починки на роутере (код {rc}): {err or out}")
+            flush_windows_dns()
+            return out or "Правила и службы роутера восстановлены."
+        finally:
+            client.close()
+
 
 # ---------------- WINDOWS DPAPI (ENCRYPTED SAVED PASSWORD) ----------------
 class _DATA_BLOB(ctypes.Structure):
@@ -1892,3 +2017,164 @@ def check_github_update(current_version: str) -> dict:
         "download_url": download_url,
         "notes": (data.get("body") or "").strip(),
     }
+
+
+# ---------------- PC DNS & VPN DIAGNOSTICS (WINDOWS) ----------------
+def diagnose_pc_dns_vpn(router_host: str, test_domain: str = "youtube.com") -> dict:
+    """Проверяет локальные настройки Windows: активные VPN/TUN, прокси, DNS адаптера и FakeDNS-резолв."""
+    checks = []
+    adapter_name = ""
+    needs_dns_reset = False
+    has_local_vpn = False
+
+    router_host = (router_host or "").strip()
+    subnet_prefix = ".".join(router_host.split(".")[:3]) + "." if is_ipv4(router_host) else ""
+
+    if os.name == "nt":
+        ps_cmd = (
+            "$ErrorActionPreference='SilentlyContinue'; "
+            "$vpn = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and ($_.Name -match 'tun|tap|wintun|wireguard|amnezia|sing|neko|openvpn|xray|v2ray|warp|vpn' -or $_.InterfaceDescription -match 'tun|tap|wintun|wireguard|amnezia|sing|neko|openvpn|warp') } | ForEach-Object { $_.Name + ' (' + $_.InterfaceDescription + ')' }); "
+            "$ips = @(Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -like '" + subnet_prefix + "*' }); "
+            "$ifAlias = if ($ips.Count -gt 0) { $ips[0].InterfaceAlias } else { '' }; "
+            "$dns4 = @(); $dns6 = @(); "
+            "if ($ifAlias) { "
+            "  $dns4 = @((Get-DnsClientServerAddress -InterfaceAlias $ifAlias -AddressFamily IPv4).ServerAddresses); "
+            "  $dns6 = @((Get-DnsClientServerAddress -InterfaceAlias $ifAlias -AddressFamily IPv6).ServerAddresses); "
+            "}; "
+            "$reg = Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'; "
+            "$obj = [PSCustomObject]@{ vpn=$vpn; adapter=$ifAlias; dns4=$dns4; dns6=$dns6; proxy_en=[int]$reg.ProxyEnable; proxy_srv=[string]$reg.ProxyServer }; "
+            "$obj | ConvertTo-Json -Compress"
+        )
+        try:
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            r = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                capture_output=True,
+                timeout=10,
+                startupinfo=si,
+            )
+            raw = r.stdout.decode("utf-8", errors="ignore").strip()
+            info = json.loads(raw) if raw.startswith("{") else {}
+        except Exception:
+            info = {}
+
+        vpn_list = info.get("vpn") or []
+        if isinstance(vpn_list, str):
+            vpn_list = [vpn_list] if vpn_list else []
+        proxy_en = bool(info.get("proxy_en"))
+        proxy_srv = (info.get("proxy_srv") or "").strip()
+
+        if vpn_list or proxy_en:
+            has_local_vpn = True
+            det = []
+            if vpn_list:
+                det.append("TUN/VPN-адаптеры: " + ", ".join(vpn_list))
+            if proxy_en:
+                det.append(f"Системный прокси Windows: {proxy_srv or 'включён'}")
+            checks.append(
+                (
+                    "warn",
+                    "ПК: включён локальный VPN или прокси на компьютере",
+                    "; ".join(det)
+                    + ". Локальный VPN перехватывает трафик раньше роутера — чтобы проверить VPN самого роутера, временно выключите его.",
+                )
+            )
+        else:
+            checks.append(("ok", "ПК: конфликтующих локальных VPN / прокси не найдено", "Трафик ПК идёт напрямую через роутер."))
+
+        adapter_name = info.get("adapter") or ""
+        dns4 = info.get("dns4") or []
+        dns6 = info.get("dns6") or []
+        if isinstance(dns4, str):
+            dns4 = [dns4] if dns4 else []
+        if isinstance(dns6, str):
+            dns6 = [dns6] if dns6 else []
+
+        if adapter_name:
+            # Нормально, если IPv4 DNS == [router_host] и нет сторонних DNS / IPv6 DNS
+            foreign_v4 = [d for d in dns4 if d and d != router_host]
+            if not foreign_v4 and not dns6 and router_host in dns4:
+                checks.append(("ok", f"ПК: DNS адаптера «{adapter_name}» настроен правильно", f"DNS IPv4: {', '.join(dns4)} (указывает на роутер)."))
+            else:
+                needs_dns_reset = True
+                details = []
+                if dns4:
+                    details.append("IPv4 DNS: " + ", ".join(dns4))
+                if dns6:
+                    details.append("IPv6 DNS: " + ", ".join(dns6))
+                checks.append(
+                    (
+                        "warn",
+                        f"ПК: на адаптере «{adapter_name}» заданы сторонние или IPv6 DNS",
+                        ("; ".join(details) or "DNS не указывает на роутер")
+                        + f". Рекомендуется сбросить DNS Windows на автоматическое получение от роутера ({router_host}).",
+                    )
+                )
+        else:
+            checks.append(("warn", "ПК: не найден адаптер в подсети роутера", f"Убедитесь, что ПК подключён к Wi-Fi / LAN роутера {router_host}."))
+
+    # Проверка реального резолва Windows
+    try:
+        pc_ip = socket.gethostbyname(test_domain)
+        if pc_ip.startswith(("198.18.", "198.19.")):
+            checks.append(
+                (
+                    "ok",
+                    f"ПК: Windows получает FakeDNS для {test_domain}",
+                    f"IP в Windows: {pc_ip}. Если в Chrome всё равно старый IP — отключите «Безопасный DNS (DoH)» в Chrome и перезапустите браузер.",
+                )
+            )
+        else:
+            checks.append(
+                (
+                    "warn" if has_local_vpn else "err",
+                    f"ПК: Windows НЕ получает FakeDNS для {test_domain}",
+                    f"Windows получила обычный IP ({pc_ip}) вместо 198.18.x.x. "
+                    + (
+                        "Вероятно, из-за включённого локального VPN на ПК."
+                        if has_local_vpn
+                        else "Нажмите «Починить на роутере + очистить кэш ПК» и/или «Сбросить DNS Windows на авто»."
+                    ),
+                )
+            )
+    except Exception as exc:
+        checks.append(("err", f"ПК: не удалось разрешить домен {test_domain}", str(exc)))
+
+    return {
+        "checks": checks,
+        "adapter_name": adapter_name,
+        "needs_dns_reset": needs_dns_reset,
+        "has_local_vpn": has_local_vpn,
+    }
+
+
+def reset_windows_adapter_dns_dhcp(adapter_name: str):
+    """Сбрасывает IPv4 и IPv6 DNS адаптера Windows на авто (от роутера) с запросом прав администратора (UAC)."""
+    if os.name != "nt":
+        raise RuntimeError("Функция доступна только на Windows.")
+    if not adapter_name:
+        raise ValueError("Не указано имя сетевого адаптера Windows.")
+    safe_name = adapter_name.replace("'", "''")
+    inner = (
+        f"Set-DnsClientServerAddress -InterfaceAlias '{safe_name}' -ResetServerAddresses; "
+        "Clear-DnsClientCache"
+    )
+    # Кодируем в UTF-16LE base64, чтобы кириллические имена адаптеров («Беспроводная сеть») передавались без искажений
+    enc_cmd = base64.b64encode(inner.encode("utf-16le")).decode("ascii")
+    ps = (
+        "Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden "
+        f"-ArgumentList '-NoProfile','-EncodedCommand','{enc_cmd}'"
+    )
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    r = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", ps],
+        capture_output=True,
+        timeout=30,
+        startupinfo=si,
+    )
+    if r.returncode != 0:
+        err = r.stderr.decode("utf-8", errors="ignore").strip()
+        raise RuntimeError(err or "Пользователь отменил запрос прав администратора или произошла ошибка сброса DNS.")
+    flush_windows_dns()

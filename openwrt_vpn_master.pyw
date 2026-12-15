@@ -13,7 +13,7 @@ import webbrowser
 
 import router_core as core
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 
 WELCOME_TEXT = """Добро пожаловать в OpenWrt VPN Master!
 
@@ -454,7 +454,13 @@ class OpenWrtVpnMasterApp(tk.Tk):
             command=self.on_toggle_vpn,
             state="disabled",
         )
-        self.btn_toggle_vpn.pack(side="right", padx=8, pady=4)
+        self.btn_toggle_vpn.pack(side="right", padx=(4, 8), pady=4)
+        self.btn_diag_dns = ttk.Button(
+            health_wrap,
+            text="🛠 Диагностика и починка DNS",
+            command=self.on_open_diagnostics,
+        )
+        self.btn_diag_dns.pack(side="right", padx=(4, 0), pady=4)
 
         self.nb = ttk.Notebook(self)
         self.nb.pack(fill="both", expand=True, padx=14, pady=(0, 8))
@@ -914,6 +920,254 @@ class OpenWrtVpnMasterApp(tk.Tk):
             else "VPN поставлен на паузу (все настройки сохранены, трафик идёт напрямую)."
         )
         self._set_busy(False, msg)
+
+    # ---------------- DNS & VPN DIAGNOSTICS + AUTO-REPAIR ----------------
+    def on_open_diagnostics(self):
+        dlg = tk.Toplevel(self)
+        dlg.title("Диагностика и починка DNS / VPN (ПК + Роутер)")
+        dlg.geometry("760x560")
+        dlg.minsize(660, 460)
+        dlg.resizable(True, True)
+        dlg.configure(bg="#F5F7FA")
+        dlg.transient(self)
+        dlg.grab_set()
+
+        state = {"adapter": "", "busy": False}
+
+        # Нижняя панель кнопок — упаковывается первой, чтобы никогда не обрезалась
+        foot = ttk.Frame(dlg, padding=(14, 8, 14, 14))
+        foot.pack(side="bottom", fill="x")
+
+        btn_repair_router = ttk.Button(
+            foot,
+            text="Починить на роутере + очистить кэш ПК",
+            style="Accent.TButton",
+        )
+        btn_repair_router.pack(side="left", ipadx=6, ipady=3)
+
+        btn_reset_win_dns = ttk.Button(
+            foot,
+            text="Сбросить DNS Windows на авто",
+            state="disabled",
+        )
+        btn_reset_win_dns.pack(side="left", padx=(8, 0), ipady=3)
+
+        btn_chrome_help = ttk.Button(
+            foot,
+            text="Памятка Chrome / Edge",
+        )
+        btn_chrome_help.pack(side="left", padx=(8, 0), ipady=3)
+
+        ttk.Button(foot, text="Закрыть", command=dlg.destroy).pack(side="right", ipady=3, ipadx=8)
+
+        # Верхняя панель
+        head = ttk.Frame(dlg, padding=(14, 12, 14, 6))
+        head.pack(side="top", fill="x")
+        ttk.Label(
+            head,
+            text="Если VPN на роутере включён, но сайты на компьютере открываются напрямую или не грузятся — запустите проверку:",
+            style="Section.TLabel",
+            wraplength=720,
+        ).pack(anchor="w")
+
+        ctrl = ttk.Frame(head)
+        ctrl.pack(fill="x", pady=(8, 0))
+        ttk.Label(ctrl, text="Тестовый домен из списка VPN:").pack(side="left")
+        dom_var = tk.StringVar(value="youtube.com")
+        ttk.Entry(ctrl, textvariable=dom_var, width=24).pack(side="left", padx=(6, 8))
+        btn_run = ttk.Button(ctrl, text="Проверить снова", style="Accent.TButton")
+        btn_run.pack(side="left")
+        diag_status = tk.StringVar(value="Выполняю диагностику...")
+        ttk.Label(ctrl, textvariable=diag_status, style="Hint.TLabel").pack(side="left", padx=(12, 0))
+
+        # Поле отчёта со скроллбаром и цветовыми тегами
+        body = ttk.Frame(dlg, padding=(14, 4, 14, 4))
+        body.pack(side="top", fill="both", expand=True)
+        out_box = tk.Text(
+            body, wrap="word", font=("Segoe UI", 9), bg="#FFFFFF", fg="#0F172A",
+            relief="solid", bd=1, padx=12, pady=10
+        )
+        sb = ttk.Scrollbar(body, orient="vertical", command=out_box.yview)
+        out_box.configure(yscrollcommand=sb.set)
+        out_box.tag_configure("hdr", font=("Segoe UI", 10, "bold"), foreground="#0F172A")
+        out_box.tag_configure("ok", font=("Segoe UI", 9, "bold"), foreground="#15803D")
+        out_box.tag_configure("warn", font=("Segoe UI", 9, "bold"), foreground="#B45309")
+        out_box.tag_configure("err", font=("Segoe UI", 9, "bold"), foreground="#B91C1C")
+        out_box.tag_configure("det", font=("Segoe UI", 9), foreground="#475569")
+        out_box.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        def set_diag_busy(busy: bool, msg: str):
+            state["busy"] = busy
+            st = "disabled" if busy else "normal"
+            btn_run.configure(state=st)
+            btn_repair_router.configure(state=st)
+            if busy:
+                btn_reset_win_dns.configure(state="disabled")
+            else:
+                btn_reset_win_dns.configure(state="normal" if state["adapter"] else "disabled")
+            diag_status.set(msg)
+
+        def write_report(pc_res, router_res, router_err):
+            if not dlg.winfo_exists():
+                return
+            out_box.configure(state="normal")
+            out_box.delete("1.0", "end")
+
+            icons = {"ok": "✅", "warn": "⚠", "err": "❌"}
+
+            out_box.insert("end", "1. Проверка компьютера (Windows)\n", "hdr")
+            for level, title, detail in pc_res.get("checks", []):
+                out_box.insert("end", f"  {icons.get(level, '•')} {title}\n", level)
+                if detail:
+                    out_box.insert("end", f"      {detail}\n", "det")
+
+            out_box.insert("end", "\n2. Проверка роутера (OpenWrt)\n", "hdr")
+            if router_err:
+                out_box.insert("end", f"  ❌ Не удалось подключиться к роутеру по SSH\n", "err")
+                out_box.insert("end", f"      {router_err}\n", "det")
+            elif router_res:
+                for level, title, detail in router_res.get("checks", []):
+                    out_box.insert("end", f"  {icons.get(level, '•')} {title}\n", level)
+                    if detail:
+                        out_box.insert("end", f"      {detail}\n", "det")
+
+            out_box.insert("end", "\n3. Если выше всё зелёное, но в Chrome/Edge старый IP:\n", "hdr")
+            out_box.insert(
+                "end",
+                "      Откройте в браузере chrome://settings/security → отключите «Безопасный DNS (DoH)» "
+                "(или выберите «Использовать текущего поставщика услуг»), затем перезапустите браузер.\n",
+                "det",
+            )
+            out_box.configure(state="disabled")
+
+            state["adapter"] = pc_res.get("adapter_name", "")
+            has_issues = any(
+                lvl in ("err", "warn")
+                for lvl, _, _ in (pc_res.get("checks", []) + (router_res.get("checks", []) if router_res else []))
+            )
+            if router_err:
+                set_diag_busy(False, "ПК проверен, но к роутеру подключиться не удалось (проверьте пароль).")
+            elif has_issues:
+                set_diag_busy(False, "Найдены замечания — воспользуйтесь кнопками починки ниже.")
+            else:
+                set_diag_busy(False, "Всё отлично! И компьютер, и роутер настроены правильно.")
+
+        def run_diag():
+            dom, err = core.normalize_domain(dom_var.get())
+            if err:
+                dom = "youtube.com"
+                dom_var.set(dom)
+            host = self.host_var.get().strip()
+            set_diag_busy(True, "Проверяю ПК и роутер...")
+
+            def worker():
+                pc_res = core.diagnose_pc_dns_vpn(host, test_domain=dom)
+                router_res, router_err = None, None
+                try:
+                    router_res = self._client().diagnose_router_dns_vpn(test_domain=dom)
+                except Exception as exc:
+                    router_err = str(exc)
+                self.after(0, lambda p=pc_res, r=router_res, e=router_err: write_report(p, r, e))
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def do_repair_router():
+            set_diag_busy(True, "Чиню время, dnsmasq, nftables и Xray на роутере + чищу кэш ПК...")
+
+            def worker():
+                try:
+                    out = self._client().repair_router_dns_vpn()
+                    self.after(0, lambda o=out: on_repair_ok(o))
+                except Exception as exc:
+                    err_msg = str(exc)
+                    self.after(0, lambda m=err_msg: on_repair_err(m))
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def on_repair_ok(out):
+            if not dlg.winfo_exists():
+                return
+            messagebox.showinfo(
+                "Починка выполнена",
+                f"Настройки DNS, часов, файрвола (перехват 53 + блок QUIC/DoH) и Xray на роутере восстановлены!\n"
+                f"Кэш DNS Windows очищен.\n\n{out}\n\nСейчас запущу повторную проверку.",
+                parent=dlg,
+            )
+            run_diag()
+
+        def on_repair_err(err_msg):
+            if not dlg.winfo_exists():
+                return
+            set_diag_busy(False, "Ошибка починки на роутере.")
+            messagebox.showerror("Ошибка починки", err_msg, parent=dlg)
+
+        def do_reset_win_dns():
+            adapter = state.get("adapter", "")
+            if not adapter:
+                return
+            ok = messagebox.askyesno(
+                "Сбросить DNS Windows на авто?",
+                f"Сбросить вручную заданные IPv4/IPv6 DNS на адаптере «{adapter}»,\n"
+                f"чтобы Windows автоматически получала DNS от роутера ({self.host_var.get().strip()})?\n\n"
+                "Windows запросит подтверждение прав администратора (UAC).",
+                parent=dlg,
+            )
+            if not ok:
+                return
+            set_diag_busy(True, f"Сбрасываю DNS адаптера «{adapter}» на авто...")
+
+            def worker():
+                try:
+                    core.reset_windows_adapter_dns_dhcp(adapter)
+                    self.after(0, on_win_dns_ok)
+                except Exception as exc:
+                    err_msg = str(exc)
+                    self.after(0, lambda m=err_msg: on_win_dns_err(m))
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def on_win_dns_ok():
+            if not dlg.winfo_exists():
+                return
+            messagebox.showinfo(
+                "DNS Windows сброшен",
+                f"DNS адаптера «{state['adapter']}» переведён в режим автоматического получения от роутера.\n"
+                "Кэш DNS Windows очищен. Запускаю повторную проверку.",
+                parent=dlg,
+            )
+            run_diag()
+
+        def on_win_dns_err(err_msg):
+            if not dlg.winfo_exists():
+                return
+            set_diag_busy(False, "Сброс DNS Windows отменён или не удался.")
+            messagebox.showwarning("Сброс DNS Windows", err_msg, parent=dlg)
+
+        def show_chrome_help():
+            msg = (
+                "Почему браузер (Chrome / Edge / Яндекс) иногда показывает старый IP, "
+                "даже когда VPN на роутере работает:\n\n"
+                "1. Встроенный «Безопасный DNS (DoH)» шифрует DNS-запросы браузера мимо роутера.\n"
+                "   • Откройте в адресной строке: chrome://settings/security\n"
+                "   • В пункте «Использовать безопасный DNS» выберите «С текущим поставщиком услуг» "
+                "или временно выключите этот переключатель.\n\n"
+                "2. Внутренний DNS-кэш браузера держит старый IP до перезапуска.\n"
+                "   • Откройте: chrome://net-internals/#dns → нажмите «Clear host cache»\n"
+                "   • Либо просто полностью закройте и заново откройте браузер.\n\n"
+                "Скопировать «chrome://settings/security» в буфер обмена?"
+            )
+            if messagebox.askyesno("Памятка для Chrome / Edge", msg, parent=dlg):
+                self.clipboard_clear()
+                self.clipboard_append("chrome://settings/security")
+                diag_status.set("Скопировано в буфер: chrome://settings/security")
+
+        btn_run.configure(command=run_diag)
+        btn_repair_router.configure(command=do_repair_router)
+        btn_reset_win_dns.configure(command=do_reset_win_dns)
+        btn_chrome_help.configure(command=show_chrome_help)
+
+        dlg.after(100, run_diag)
 
     def _on_error(self, title, detail):
         self._set_busy(False, f"Ошибка: {title}")

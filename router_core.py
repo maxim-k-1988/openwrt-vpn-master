@@ -1948,11 +1948,25 @@ def dpapi_decrypt_str(b64: str) -> str:
 # ---------------- DESKTOP SHORTCUT (WINDOWS) ----------------
 def _windows_desktop_dir() -> str:
     if os.name == "nt":
+        # Нативный Win32 API SHGetFolderPathW (CSIDL_DESKTOPDIRECTORY = 0x0010) — чистый Unicode, без PowerShell!
+        try:
+            buf = ctypes.create_unicode_buffer(260)
+            if ctypes.windll.shell32.SHGetFolderPathW(0, 0x0010, 0, 0, buf) == 0:
+                p = buf.value.strip()
+                if p and os.path.isdir(p):
+                    return p
+        except Exception:
+            pass
         try:
             si = subprocess.STARTUPINFO()
             si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
             r = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", "[Environment]::GetFolderPath('Desktop')"],
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; [Environment]::GetFolderPath('Desktop')",
+                ],
                 capture_output=True,
                 timeout=6,
                 startupinfo=si,
@@ -1970,7 +1984,7 @@ def desktop_shortcut_path() -> str:
 
 
 def create_desktop_shortcut() -> str:
-    """Создаёт ярлык OpenWrt VPN Master.lnk на Рабочем столе Windows."""
+    """Создаёт ярлык OpenWrt VPN Master.lnk на Рабочем столе Windows (поддерживает кириллицу и OneDrive)."""
     lnk_path = desktop_shortcut_path()
     if getattr(sys, "frozen", False):
         target = sys.executable
@@ -1995,17 +2009,19 @@ def create_desktop_shortcut() -> str:
         "$sc.Description = 'OpenWrt VPN Master — безопасная настройка и управление VPN на роутере'; "
         "$sc.Save()"
     )
+    # UTF-16LE base64 гарантирует передачу кириллических путей (OneDrive\Рабочий стол) без искажений
+    enc_cmd = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
     si = subprocess.STARTUPINFO()
     si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
     r = subprocess.run(
-        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", enc_cmd],
         capture_output=True,
         timeout=10,
         startupinfo=si,
     )
     if r.returncode != 0 or not os.path.exists(lnk_path):
-        err = r.stderr.decode("utf-8", errors="ignore").strip()
-        raise RuntimeError(err or "Не удалось создать ярлык на Рабочем столе.")
+        err = r.stderr.decode("cp866", errors="ignore").strip() or r.stderr.decode("utf-8", errors="ignore").strip()
+        raise RuntimeError(err or f"Не удалось создать ярлык: {lnk_path}")
     return lnk_path
 
 

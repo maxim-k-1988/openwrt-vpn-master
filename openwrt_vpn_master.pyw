@@ -1,0 +1,1302 @@
+# -*- coding: utf-8 -*-
+"""
+OpenWrt VPN Master — безопасный установщик и менеджер VPN (Xray VLESS) для роутеров OpenWrt 22.03+.
+"""
+
+import json
+import os
+import re
+import threading
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+import webbrowser
+
+import router_core as core
+
+APP_VERSION = "1.0.0"
+
+WELCOME_TEXT = """Добро пожаловать в OpenWrt VPN Master!
+
+Что делает эта программа:
+• Безопасно настраивает быстрый VPN (Xray / VLESS) прямо на роутере с прошивкой OpenWrt 22.03+.
+• Позволяет гибко управлять списком доменов (YouTube, соцсети, нейросети), вручную выбирать страну
+  из вашей подписки и переключать 3 режима маршрутизации (Выборочно / Весь зарубежный / 100% весь трафик).
+
+Это безопасно — вот как проходит процесс:
+1. Сначала нажмите «1. Проверить роутер» — программа только прочитает информацию о роутере.
+   Если вы не знаете, какая у вас прошивка, не переживайте: если там заводская прошивка (TP-Link,
+   Xiaomi, Keenetic и др.), программа сама определит это, ничего не изменит и подскажет, что делать.
+2. Прошивка, загрузчик и ядро роутера НЕ трогаются — «окирпичить» роутер невозможно.
+3. Перед установкой программа автоматически сохранит резервную копию настроек в папку backups/.
+4. В любой момент можно нажать «Откатить всё / Удалить VPN» и вернуть роутер в исходное состояние.
+
+Примечание: ваша ссылка подписки VPN вводится локально и никуда не передаётся.
+
+Создано:
+• Идея, тестирование и публикация: Максим
+• Архитектура и разработка: Antigravity (Google DeepMind AI Assistant)
+• Открытый исходный код (MIT License), без телеметрии и рекламы."""
+
+ABOUT_TEXT = f"""OpenWrt VPN Master v{APP_VERSION}
+
+Универсальный безопасный установщик и менеджер выборочного / полного VPN
+(Xray-core VLESS + FakeDNS + nftables) для роутеров на базе OpenWrt 22.03+.
+
+Основные возможности:
+• Pre-flight диагностика роутера и определение типа прошивки (только чтение)
+• Автоподбор и установка официального Xray-core под процессор роутера
+• Полный автобэкап настроек и безопасный откат в 1 клик
+• Умный менеджер доменов (очистка ссылок, проверка маршрута, сброс DNS)
+• Загрузка подписок Hiddify / v2rayN / vless:// и ручной выбор локации
+• 3 режима маршрутизации: Выборочно / Весь зарубежный / 100% весь трафик
+
+Авторы:
+• Идея, тестирование и публикация: Максим
+• Архитектура, код и отладка: Antigravity (Google DeepMind AI Assistant)
+
+Лицензия: MIT (Open Source, без телеметрии и сбора личных данных)."""
+
+
+GUIDE_TEXT = """ИНСТРУКЦИЯ ПО УСТАНОВКЕ И РАБОТЕ С OPENWRT VPN MASTER
+
+══════════════════════════════════════════════════════════════
+ЧАСТЬ 1. ПЕРВИЧНАЯ НАСТРОЙКА РОУТЕРА (ВКЛАДКА «МАСТЕР УСТАНОВКИ»)
+══════════════════════════════════════════════════════════════
+
+Что требуется:
+• Роутер с уже установленной прошивкой OpenWrt 22.03 / 23.05 / 24.10+ (firewall4).
+• Минимум 20 МБ свободной флеш-памяти и 128 МБ оперативной памяти.
+• Компьютер, подключённый к этому роутеру (по кабелю или Wi-Fi) + интернет на ПК
+  (чтобы программа могла один раз скачать официальный Xray под процессор роутера).
+• Ваша ссылка подписки VPN (Hiddify SUB / v2rayN) или ссылки vless://.
+
+Порядок действий:
+1. Сверху введите IP роутера (обычно 192.168.1.1), логин (root) и пароль
+   (если на новом OpenWrt пароль ещё не задавался — оставьте поле пустым).
+2. Нажмите «1. Проверить роутер» — программа проверит совместимость, память и
+   процессор, ничего не меняя на роутере.
+3. Вставьте свою ссылку подписки VPN и нажмите «Проверить подписку» — убедитесь,
+   что серверы/локации определились.
+4. Выберите режим подключения роутера:
+   • «Основной роутер» — IP и Wi-Fi не трогаются.
+   • «Второй роутер каскадом» — IP сменится на 192.168.2.1 (чтобы не конфликтовать
+     с основным 192.168.1.1) и настроится отдельная Wi-Fi сеть.
+5. Нажмите «Установить и настроить VPN». Перед установкой программа автоматически
+   сохранит бэкап настроек роутера в папку backups/ рядом с этой программой.
+6. Если что-то не понравилось — кнопка «Откатить всё / Удалить VPN» за 5 секунд
+   удалит Xray и все правила маршрутизации, вернув роутер в исходное состояние.
+
+══════════════════════════════════════════════════════════════
+ЧАСТЬ 2. ДОБАВЛЕНИЕ ДОМЕНОВ (ВКЛАДКА «СПИСОК ДОМЕНОВ VPN»)
+══════════════════════════════════════════════════════════════
+
+• Пишите основной домен без https:// и пути: например,  2ip.io  или  openai.com.
+  (Если вставите целую ссылку из браузера — программа очистит её сама.)
+• Основной домен покрывает все поддомены (openai.com → api.openai.com, auth.openai.com).
+• Если сайт открылся, но не грузятся картинки/видео — откройте в Chrome F12 → Сеть,
+  найдите домен красных строк (CDN) и добавьте его в список.
+• Российские сайты (.ru, банки, Госуслуги) добавлять не нужно — они работают напрямую
+  быстрее и не расходуют лимит VPN.
+• После сохранения кэш DNS Windows очищается автоматически. В Chrome для уже открытых
+  вкладок закройте и снова откройте браузер (или очистите chrome://net-internals/#dns).
+
+══════════════════════════════════════════════════════════════
+ЧАСТЬ 3. ЛОКАЦИИ И 3 РЕЖИМА МАРШРУТИЗАЦИИ (ВКЛАДКА «ПРОФИЛЬ И ЛОКАЦИЯ»)
+══════════════════════════════════════════════════════════════
+
+• Можно загрузить обновлённую подписку по ссылке, выбрать конкретную страну вручную
+  или оставить «Автовыбор (самый быстрый + резерв)».
+• Режим XHTTP: «auto» — быстрее для прямых серверов; «packet-up» — если сервер
+  работает за Cloudflare CDN.
+• Три режима маршрутизации роутера:
+  1) «Выборочно» — в VPN только домены из списка (максимум скорости и экономия трафика).
+  2) «Весь зарубежный трафик» — всё зарубежное в VPN, а .ru / .рф / .su / .by напрямую.
+  3) «100% весь трафик» — вообще весь интернет роутера через VPN (кроме локальной сети).
+"""
+
+
+class OpenWrtVpnMasterApp(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("OpenWrt VPN Master — Установщик и Менеджер роутера")
+        self.geometry("920x690")
+        self.minsize(820, 600)
+        self.configure(bg="#F5F7FA")
+
+        self.preflight = None
+        self.wizard_nodes = []
+
+        self.domains = []
+        self.domains_dirty = False
+
+        self.xray_cfg = {}
+        self.profile_meta = {}
+        self.nodes = []
+        self.selected_location = "auto"
+        self.routing_mode = "selective"
+
+        self._setup_style()
+        self._build_ui()
+        self._bind_clipboard_shortcuts()
+        self.after(150, self._maybe_show_welcome)
+
+    def _prefs_path(self):
+        return os.path.join(core.app_base_dir(), "ui_prefs.json")
+
+    def _maybe_show_welcome(self):
+        try:
+            if os.path.exists(self._prefs_path()):
+                p = json.load(open(self._prefs_path(), encoding="utf-8"))
+                if p.get("hide_welcome"):
+                    return
+        except Exception:
+            pass
+        self.show_welcome_dialog(first_run=True)
+
+    def show_welcome_dialog(self, first_run=False):
+        dlg = tk.Toplevel(self)
+        dlg.title("Перед началом — OpenWrt VPN Master")
+        dlg.geometry("640x430")
+        dlg.resizable(False, False)
+        dlg.configure(bg="#F5F7FA")
+        dlg.transient(self)
+        dlg.grab_set()
+
+        txt = tk.Text(
+            dlg, wrap="word", font=("Segoe UI", 9), bg="#FFFFFF", fg="#1E293B",
+            relief="solid", bd=1, padx=14, pady=12
+        )
+        txt.insert("1.0", WELCOME_TEXT.strip())
+        txt.configure(state="disabled")
+        txt.pack(fill="both", expand=True, padx=14, pady=(14, 8))
+
+        foot = ttk.Frame(dlg, padding=(14, 0, 14, 12))
+        foot.pack(fill="x")
+
+        dont_show = tk.BooleanVar(value=False)
+        if first_run:
+            ttk.Checkbutton(foot, text="Больше не показывать это окно при запуске", variable=dont_show).pack(side="left")
+
+        def on_close():
+            if first_run and dont_show.get():
+                try:
+                    with open(self._prefs_path(), "w", encoding="utf-8") as f:
+                        json.dump({"hide_welcome": True}, f)
+                except Exception:
+                    pass
+            dlg.destroy()
+
+        ttk.Button(foot, text="Понятно, начать работу", style="Accent.TButton", command=on_close).pack(side="right", ipadx=8, ipady=3)
+        dlg.protocol("WM_DELETE_WINDOW", on_close)
+
+    def show_about_dialog(self):
+        messagebox.showinfo("О программе — OpenWrt VPN Master", ABOUT_TEXT)
+
+    def on_detect_gateway(self):
+        self.status_var.set("Определяю IP текущего роутера...")
+
+        def worker():
+            gw = core.detect_default_gateway()
+            self.after(0, lambda: self._on_gw_detected(gw))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_gw_detected(self, gw):
+        self.host_var.set(gw)
+        self.status_var.set(f"Определён IP текущего шлюза (роутера): {gw}. Нажмите «1. Проверить роутер».")
+
+    def _setup_style(self):
+        style = ttk.Style(self)
+        try:
+            style.theme_use("vista")
+        except Exception:
+            pass
+        style.configure("TFrame", background="#F5F7FA")
+        style.configure("TLabel", background="#F5F7FA", foreground="#1E293B", font=("Segoe UI", 9))
+        style.configure("Title.TLabel", background="#F5F7FA", foreground="#0F172A", font=("Segoe UI", 12, "bold"))
+        style.configure("Section.TLabel", background="#F5F7FA", foreground="#0F172A", font=("Segoe UI", 9, "bold"))
+        style.configure("Hint.TLabel", background="#F5F7FA", foreground="#475569", font=("Segoe UI", 9))
+        style.configure("Accent.TButton", font=("Segoe UI", 9, "bold"))
+
+    def _bind_clipboard_shortcuts(self):
+        def on_ctrl_key(event):
+            w = event.widget
+            if not isinstance(w, (tk.Entry, ttk.Entry, tk.Text)):
+                return
+            kc = event.keycode
+            if kc == 86:
+                w.event_generate("<<Paste>>")
+                return "break"
+            if kc == 67:
+                w.event_generate("<<Copy>>")
+                return "break"
+            if kc == 88:
+                w.event_generate("<<Cut>>")
+                return "break"
+            if kc == 65:
+                if isinstance(w, tk.Text):
+                    w.tag_add("sel", "1.0", "end-1c")
+                else:
+                    w.selection_range(0, "end")
+                    w.icursor("end")
+                return "break"
+
+        self.bind_all("<Control-KeyPress>", on_ctrl_key)
+
+        ctx_menu = tk.Menu(self, tearoff=0)
+        ctx_menu.add_command(label="Вставить", command=lambda: self.focus_get().event_generate("<<Paste>>"))
+        ctx_menu.add_command(label="Копировать", command=lambda: self.focus_get().event_generate("<<Copy>>"))
+        ctx_menu.add_command(label="Вырезать", command=lambda: self.focus_get().event_generate("<<Cut>>"))
+        ctx_menu.add_separator()
+        ctx_menu.add_command(label="Выделить всё", command=self._select_all_focused)
+
+        def show_menu(event):
+            w = event.widget
+            if isinstance(w, (tk.Entry, ttk.Entry, tk.Text)):
+                w.focus_set()
+                ctx_menu.tk_popup(event.x_root, event.y_root)
+
+        self.bind_all("<Button-3>", show_menu)
+
+    def _select_all_focused(self):
+        w = self.focus_get()
+        if isinstance(w, tk.Text):
+            w.tag_add("sel", "1.0", "end-1c")
+        elif isinstance(w, (tk.Entry, ttk.Entry)):
+            w.selection_range(0, "end")
+            w.icursor("end")
+
+    def _build_ui(self):
+        top = ttk.Frame(self, padding=(14, 10, 14, 4))
+        top.pack(fill="x")
+        ttk.Label(top, text="OpenWrt VPN Master — Установщик и Менеджер роутера", style="Title.TLabel").pack(side="left")
+        ttk.Button(top, text="О программе", command=self.show_about_dialog).pack(side="right")
+        ttk.Button(top, text="Как это работает?", command=lambda: self.show_welcome_dialog(first_run=False)).pack(side="right", padx=(0, 6))
+
+        conn_bar = ttk.Frame(self, padding=(14, 0, 14, 8))
+        conn_bar.pack(fill="x")
+        ttk.Label(conn_bar, text="IP роутера:").pack(side="left")
+        self.host_var = tk.StringVar(value=core.detect_default_gateway())
+        ttk.Entry(conn_bar, textvariable=self.host_var, width=15).pack(side="left", padx=(4, 4))
+        ttk.Button(conn_bar, text="Найти IP", command=self.on_detect_gateway).pack(side="left", padx=(0, 10))
+        ttk.Label(conn_bar, text="Логин:").pack(side="left")
+        self.user_var = tk.StringVar(value="root")
+        ttk.Entry(conn_bar, textvariable=self.user_var, width=8).pack(side="left", padx=(4, 10))
+        ttk.Label(conn_bar, text="Пароль:").pack(side="left")
+        self.pass_var = tk.StringVar(value="")
+        ttk.Entry(conn_bar, textvariable=self.pass_var, width=13, show="•").pack(side="left", padx=(4, 10))
+        self.btn_connect_all = ttk.Button(conn_bar, text="Подключиться / Обновить", command=self.on_load_all)
+        self.btn_connect_all.pack(side="left")
+        ttk.Label(conn_bar, text="(если пароль не задан — оставьте пустым)", style="Hint.TLabel").pack(side="left", padx=(8, 0))
+
+        self.nb = ttk.Notebook(self)
+        self.nb.pack(fill="both", expand=True, padx=14, pady=(0, 8))
+
+        self._build_tab_wizard()
+        self._build_tab_domains()
+        self._build_tab_profile()
+        self._build_tab_guide()
+
+        self.status_var = tk.StringVar(value="Введите IP и пароль роутера, затем нажмите «1. Проверить роутер» или «Подключиться / Обновить».")
+        ttk.Label(self, textvariable=self.status_var, padding=(14, 4, 14, 8), style="Hint.TLabel").pack(fill="x")
+
+    # ---------------- TAB 1: INSTALL WIZARD ----------------
+    def _build_tab_wizard(self):
+        tab = ttk.Frame(self.nb, padding=10)
+        self.nb.add(tab, text="  Мастер установки  ")
+
+        left = ttk.Frame(tab)
+        left.pack(side="left", fill="both", expand=True, padx=(0, 12))
+
+        # Step 1: Pre-flight
+        s1_row = ttk.Frame(left)
+        s1_row.pack(fill="x", pady=(0, 4))
+        ttk.Label(s1_row, text="Шаг 1. Проверка совместимости роутера (только чтение):", style="Section.TLabel").pack(side="left")
+        self.btn_preflight = ttk.Button(s1_row, text="1. Проверить роутер", style="Accent.TButton", command=self.on_preflight)
+        self.btn_preflight.pack(side="right")
+
+        self.preflight_box = tk.Text(left, height=7, font=("Segoe UI", 9), bg="#FFFFFF", fg="#0F172A", relief="solid", bd=1, padx=8, pady=6)
+        self.preflight_box.insert("1.0", "Нажмите «1. Проверить роутер», чтобы безопасно проверить модель, OpenWrt, процессор, флеш-память и RAM.")
+        self.preflight_box.configure(state="disabled")
+        self.preflight_box.pack(fill="x", pady=(0, 10))
+
+        # Step 2: VPN subscription
+        ttk.Label(left, text="Шаг 2. Ваша подписка VPN (Hiddify SUB / v2rayN) или vless://:", style="Section.TLabel").pack(anchor="w")
+        sub_row = ttk.Frame(left)
+        sub_row.pack(fill="x", pady=(4, 4))
+        self.wiz_sub_var = tk.StringVar(value="")
+        ttk.Entry(sub_row, textvariable=self.wiz_sub_var).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self.btn_wiz_check_sub = ttk.Button(sub_row, text="Проверить подписку", command=self.on_wiz_check_sub)
+        self.btn_wiz_check_sub.pack(side="left", padx=(0, 4))
+        ttk.Button(sub_row, text="Вставить vless://", command=self.on_wiz_paste_vless).pack(side="left")
+        self.wiz_sub_lbl = ttk.Label(left, text="Подписка пока не загружена.", style="Hint.TLabel")
+        self.wiz_sub_lbl.pack(anchor="w", pady=(0, 10))
+
+        # Step 3: Network & Wi-Fi mode
+        ttk.Label(left, text="Шаг 3. Режим подключения роутера и сеть:", style="Section.TLabel").pack(anchor="w")
+        self.wiz_topo_var = tk.StringVar(value="main")
+        ttk.Radiobutton(
+            left,
+            text="Основной роутер — оставить текущие IP и Wi-Fi без изменений (самый простой вариант)",
+            variable=self.wiz_topo_var,
+            value="main",
+            command=self._toggle_cascade_fields,
+        ).pack(anchor="w", pady=(2, 1))
+        ttk.Radiobutton(
+            left,
+            text="Второй роутер каскадом — сменить LAN IP (например 192.168.2.1) и настроить Wi-Fi",
+            variable=self.wiz_topo_var,
+            value="cascade",
+            command=self._toggle_cascade_fields,
+        ).pack(anchor="w", pady=(1, 4))
+
+        self.cascade_frame = ttk.Frame(left, padding=(18, 4, 0, 8))
+        self.cascade_frame.pack(fill="x")
+        ttk.Label(self.cascade_frame, text="Новый IP:").grid(row=0, column=0, sticky="w")
+        self.wiz_lan_ip_var = tk.StringVar(value="192.168.2.1")
+        self.e_wiz_ip = ttk.Entry(self.cascade_frame, textvariable=self.wiz_lan_ip_var, width=14)
+        self.e_wiz_ip.grid(row=0, column=1, sticky="w", padx=(4, 12))
+
+        ttk.Label(self.cascade_frame, text="Имя Wi-Fi:").grid(row=0, column=2, sticky="w")
+        self.wiz_ssid_var = tk.StringVar(value="Home_VPN")
+        self.e_wiz_ssid = ttk.Entry(self.cascade_frame, textvariable=self.wiz_ssid_var, width=16)
+        self.e_wiz_ssid.grid(row=0, column=3, sticky="w", padx=(4, 12))
+
+        ttk.Label(self.cascade_frame, text="Пароль Wi-Fi:").grid(row=0, column=4, sticky="w")
+        self.wiz_wkey_var = tk.StringVar(value="")
+        self.e_wiz_wkey = ttk.Entry(self.cascade_frame, textvariable=self.wiz_wkey_var, width=14)
+        self.e_wiz_wkey.grid(row=0, column=5, sticky="w", padx=(4, 0))
+        self._toggle_cascade_fields()
+
+        # Step 4: Routing mode & XHTTP mode
+        opt_row = ttk.Frame(left)
+        opt_row.pack(fill="x", pady=(4, 8))
+        ttk.Label(opt_row, text="Маршрутизация:").pack(side="left")
+        self.wiz_mode_combo = ttk.Combobox(
+            opt_row,
+            state="readonly",
+            width=36,
+            values=[
+                "Выборочно (заблокированные + AI)",
+                "Весь зарубежный трафик (кроме .ru / .рф)",
+                "Весь трафик (100% всё через VPN)",
+            ],
+        )
+        self.wiz_mode_combo.current(0)
+        self.wiz_mode_combo.pack(side="left", padx=(6, 14))
+
+        ttk.Label(opt_row, text="XHTTP:").pack(side="left")
+        self.wiz_xhttp_combo = ttk.Combobox(
+            opt_row,
+            state="readonly",
+            width=18,
+            values=["auto (быстрее)", "packet-up (CDN)"],
+        )
+        self.wiz_xhttp_combo.current(0)
+        self.wiz_xhttp_combo.pack(side="left", padx=(6, 0))
+
+        # Action buttons
+        act_row = ttk.Frame(left)
+        act_row.pack(fill="x", pady=(6, 0))
+        self.btn_install = ttk.Button(
+            act_row,
+            text="Установить и настроить VPN на роутере",
+            style="Accent.TButton",
+            command=self.on_install_vpn,
+        )
+        self.btn_install.pack(side="left", ipady=6, ipadx=10)
+
+        self.btn_uninstall = ttk.Button(
+            act_row,
+            text="Откатить всё / Удалить VPN",
+            command=self.on_uninstall_vpn,
+        )
+        self.btn_uninstall.pack(side="right", ipady=6, ipadx=6)
+
+        # Right column: live installation log
+        right = ttk.Frame(tab, width=300)
+        right.pack(side="right", fill="both")
+        right.pack_propagate(False)
+        ttk.Label(right, text="Журнал выполнения:", style="Section.TLabel").pack(anchor="w", pady=(0, 4))
+        self.log_box = tk.Text(right, font=("Consolas", 8), bg="#0F172A", fg="#E2E8F0", relief="solid", bd=1, padx=8, pady=6, wrap="word")
+        lsb = ttk.Scrollbar(right, orient="vertical", command=self.log_box.yview)
+        self.log_box.configure(yscrollcommand=lsb.set, state="disabled")
+        self.log_box.pack(side="left", fill="both", expand=True)
+        lsb.pack(side="right", fill="y")
+
+    def _toggle_cascade_fields(self):
+        st = "normal" if self.wiz_topo_var.get() == "cascade" else "disabled"
+        for e in (self.e_wiz_ip, self.e_wiz_ssid, self.e_wiz_wkey):
+            e.configure(state=st)
+
+    def _append_log(self, msg: str):
+        self.log_box.configure(state="normal")
+        self.log_box.insert("end", msg + "\n")
+        self.log_box.see("end")
+        self.log_box.configure(state="disabled")
+
+    # ---------------- TAB 2: DOMAINS ----------------
+    def _build_tab_domains(self):
+        tab_main = ttk.Frame(self.nb, padding=10)
+        self.nb.add(tab_main, text="  Список доменов VPN  ")
+
+        left = ttk.Frame(tab_main)
+        left.pack(side="left", fill="both", expand=True, padx=(0, 10))
+
+        search_row = ttk.Frame(left)
+        search_row.pack(fill="x", pady=(0, 6))
+        ttk.Label(search_row, text="Поиск:").pack(side="left")
+        self.search_var = tk.StringVar()
+        self.search_var.trace_add("write", lambda *_: self._refresh_domains_listbox())
+        ttk.Entry(search_row, textvariable=self.search_var).pack(side="left", fill="x", expand=True, padx=(6, 8))
+        self.count_lbl = ttk.Label(search_row, text="Всего: 0", style="Hint.TLabel")
+        self.count_lbl.pack(side="right")
+
+        list_frame = ttk.Frame(left)
+        list_frame.pack(fill="both", expand=True)
+        self.listbox = tk.Listbox(
+            list_frame,
+            selectmode="extended",
+            font=("Consolas", 10),
+            bg="#FFFFFF",
+            fg="#0F172A",
+            selectbackground="#2563EB",
+            selectforeground="#FFFFFF",
+            relief="solid",
+            bd=1,
+        )
+        sb = ttk.Scrollbar(list_frame, orient="vertical", command=self.listbox.yview)
+        self.listbox.configure(yscrollcommand=sb.set)
+        self.listbox.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        left_btns = ttk.Frame(left)
+        left_btns.pack(fill="x", pady=(6, 0))
+        ttk.Button(left_btns, text="Удалить выбранные", command=self.on_delete_domains).pack(side="left")
+        ttk.Button(left_btns, text="Проверить выбранный", command=self.on_check_selected).pack(side="left", padx=(8, 0))
+
+        right = ttk.Frame(tab_main, width=340)
+        right.pack(side="right", fill="y")
+        right.pack_propagate(False)
+
+        ttk.Label(right, text="Добавить домены (по одному на строку):", style="Section.TLabel").pack(anchor="w")
+        ttk.Label(
+            right,
+            text="Можно вставлять целые ссылки из браузера\n(например: https://2ip.io/ru/ — очистится само).",
+            style="Hint.TLabel",
+            justify="left",
+        ).pack(anchor="w", pady=(2, 6))
+
+        self.add_text = tk.Text(right, height=8, font=("Consolas", 10), bg="#FFFFFF", fg="#0F172A", relief="solid", bd=1)
+        self.add_text.pack(fill="x")
+
+        add_btn_row = ttk.Frame(right)
+        add_btn_row.pack(fill="x", pady=(6, 12))
+        ttk.Button(add_btn_row, text="Вставить из буфера", command=self.on_paste_domains).pack(
+            side="left", fill="x", expand=True, padx=(0, 4)
+        )
+        ttk.Button(add_btn_row, text="+ Добавить в список", command=self.on_add_domains).pack(
+            side="right", fill="x", expand=True, padx=(4, 0)
+        )
+
+        ttk.Separator(right, orient="horizontal").pack(fill="x", pady=4)
+
+        ttk.Label(right, text="Быстрая проверка сайта на роутере:", style="Section.TLabel").pack(anchor="w", pady=(6, 2))
+        chk_row = ttk.Frame(right)
+        chk_row.pack(fill="x")
+        self.check_var = tk.StringVar(value="2ip.io")
+        ttk.Entry(chk_row, textvariable=self.check_var).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        ttk.Button(chk_row, text="Проверить", command=self.on_check_input).pack(side="right")
+        self.check_res_lbl = ttk.Label(right, text="", style="Hint.TLabel", wraplength=320, justify="left")
+        self.check_res_lbl.pack(anchor="w", pady=(4, 12))
+
+        ttk.Separator(right, orient="horizontal").pack(fill="x", pady=4)
+
+        self.btn_save_domains = ttk.Button(
+            right,
+            text="Сохранить и применить домены на роутере",
+            style="Accent.TButton",
+            command=self.on_save_domains,
+        )
+        self.btn_save_domains.pack(fill="x", pady=(10, 4), ipady=5)
+
+    # ---------------- TAB 3: PROFILE, LOCATIONS & MODE ----------------
+    def _build_tab_profile(self):
+        tab_prof = ttk.Frame(self.nb, padding=10)
+        self.nb.add(tab_prof, text="  Профиль, локация и режим  ")
+
+        ttk.Label(tab_prof, text="1. Обновление профиля VPN (подписка Hiddify / v2rayN или vless://):", style="Section.TLabel").pack(anchor="w")
+
+        url_row = ttk.Frame(tab_prof)
+        url_row.pack(fill="x", pady=(4, 6))
+        ttk.Label(url_row, text="Ссылка подписки:").pack(side="left")
+        self.sub_url_var = tk.StringVar(value="")
+        ttk.Entry(url_row, textvariable=self.sub_url_var).pack(side="left", fill="x", expand=True, padx=(6, 6))
+        self.btn_fetch_sub = ttk.Button(url_row, text="Загрузить по ссылке", command=self.on_fetch_subscription)
+        self.btn_fetch_sub.pack(side="left", padx=(0, 4))
+        ttk.Button(url_row, text="Из файла...", command=self.on_load_profile_file).pack(side="left", padx=(0, 4))
+        ttk.Button(url_row, text="Вставить vless://", command=self.on_paste_vless_dialog).pack(side="left")
+
+        ttk.Separator(tab_prof, orient="horizontal").pack(fill="x", pady=6)
+
+        mid = ttk.Frame(tab_prof)
+        mid.pack(fill="both", expand=True)
+
+        left_loc = ttk.Frame(mid)
+        left_loc.pack(side="left", fill="both", expand=True, padx=(0, 12))
+        ttk.Label(left_loc, text="2. Выбор локации VPN (выделите нужную строку):", style="Section.TLabel").pack(anchor="w", pady=(0, 4))
+
+        cols = ("mode", "name", "server", "transport")
+        self.loc_tree = ttk.Treeview(left_loc, columns=cols, show="headings", selectmode="browse", height=9)
+        self.loc_tree.heading("mode", text="Режим / ID")
+        self.loc_tree.heading("name", text="Локация / Название")
+        self.loc_tree.heading("server", text="Сервер")
+        self.loc_tree.heading("transport", text="Протокол")
+        self.loc_tree.column("mode", width=90, anchor="w")
+        self.loc_tree.column("name", width=190, anchor="w")
+        self.loc_tree.column("server", width=165, anchor="w")
+        self.loc_tree.column("transport", width=125, anchor="w")
+
+        tsb = ttk.Scrollbar(left_loc, orient="vertical", command=self.loc_tree.yview)
+        self.loc_tree.configure(yscrollcommand=tsb.set)
+        self.loc_tree.pack(side="left", fill="both", expand=True)
+        tsb.pack(side="right", fill="y")
+
+        right_loc = ttk.Frame(mid, width=250)
+        right_loc.pack(side="right", fill="y")
+        right_loc.pack_propagate(False)
+
+        ttk.Label(right_loc, text="3. Применение локации:", style="Section.TLabel").pack(anchor="w", pady=(0, 6))
+        ttk.Label(right_loc, text="Режим XHTTP:").pack(anchor="w")
+        self.xhttp_combo = ttk.Combobox(
+            right_loc,
+            state="readonly",
+            values=["auto (быстрее, прямой сервер)", "packet-up (если за Cloudflare)", "как в профиле"],
+        )
+        self.xhttp_combo.current(0)
+        self.xhttp_combo.pack(fill="x", pady=(2, 10))
+
+        self.btn_apply_profile = ttk.Button(
+            right_loc, text="Применить профиль и локацию", style="Accent.TButton", command=self.on_apply_profile
+        )
+        self.btn_apply_profile.pack(fill="x", ipady=5, pady=(0, 6))
+
+        self.current_loc_lbl = ttk.Label(right_loc, text="Выбрано: —", style="Hint.TLabel", wraplength=240, justify="left")
+        self.current_loc_lbl.pack(anchor="w", pady=(0, 10))
+
+        ttk.Separator(right_loc, orient="horizontal").pack(fill="x", pady=4)
+
+        self.btn_check_exit = ttk.Button(right_loc, text="Проверить текущий IP / страну", command=self.on_check_exit_ip)
+        self.btn_check_exit.pack(fill="x", pady=(6, 6))
+        self.exit_ip_lbl = ttk.Label(right_loc, text="", style="Hint.TLabel", wraplength=240, justify="left")
+        self.exit_ip_lbl.pack(anchor="w")
+
+        ttk.Separator(tab_prof, orient="horizontal").pack(fill="x", pady=(8, 6))
+        mode_box = ttk.Frame(tab_prof)
+        mode_box.pack(fill="x")
+        ttk.Label(mode_box, text="4. Режим маршрутизации всего роутера:", style="Section.TLabel").pack(anchor="w", pady=(0, 4))
+
+        mode_row = ttk.Frame(mode_box)
+        mode_row.pack(fill="x")
+        radios = ttk.Frame(mode_row)
+        radios.pack(side="left", fill="x", expand=True)
+
+        self.mode_var = tk.StringVar(value="selective")
+        ttk.Radiobutton(
+            radios,
+            text="Выборочно (только домены из вкладки «Список доменов» — максимум скорости и экономия трафика)",
+            variable=self.mode_var,
+            value="selective",
+        ).pack(anchor="w", pady=1)
+        ttk.Radiobutton(
+            radios,
+            text="Весь зарубежный трафик через VPN (всё .ru / .рф / .su / .by — напрямую)",
+            variable=self.mode_var,
+            value="all_except_ru",
+        ).pack(anchor="w", pady=1)
+        ttk.Radiobutton(
+            radios,
+            text="Весь трафик через VPN (100% всё, включая .ru и прямые IP)",
+            variable=self.mode_var,
+            value="all",
+        ).pack(anchor="w", pady=1)
+
+        self.btn_apply_mode = ttk.Button(mode_row, text="Применить режим", style="Accent.TButton", command=self.on_apply_routing_mode)
+        self.btn_apply_mode.pack(side="right", padx=(10, 0), ipady=6)
+
+    # ---------------- TAB 4: GUIDE ----------------
+    def _build_tab_guide(self):
+        tab_guide = ttk.Frame(self.nb, padding=10)
+        self.nb.add(tab_guide, text="  Инструкция и памятка  ")
+
+        guide_box = tk.Text(
+            tab_guide, wrap="word", font=("Segoe UI", 10), bg="#FFFFFF", fg="#1E293B", relief="solid", bd=1, padx=12, pady=10
+        )
+        gsb = ttk.Scrollbar(tab_guide, orient="vertical", command=guide_box.yview)
+        guide_box.configure(yscrollcommand=gsb.set)
+        guide_box.insert("1.0", GUIDE_TEXT.strip())
+        guide_box.configure(state="disabled")
+        guide_box.pack(side="left", fill="both", expand=True)
+        gsb.pack(side="right", fill="y")
+
+    # ---------------- SHARED HELPERS ----------------
+    def _client(self):
+        return core.RouterClient(self.host_var.get(), self.user_var.get(), self.pass_var.get())
+
+    def _set_busy(self, busy: bool, msg: str):
+        state = "disabled" if busy else "normal"
+        for btn in (
+            self.btn_connect_all,
+            self.btn_preflight,
+            self.btn_wiz_check_sub,
+            self.btn_install,
+            self.btn_uninstall,
+            self.btn_save_domains,
+            self.btn_fetch_sub,
+            self.btn_apply_profile,
+            self.btn_check_exit,
+            self.btn_apply_mode,
+        ):
+            btn.configure(state=state)
+        self.status_var.set(msg)
+
+    def _on_error(self, title, detail):
+        self._set_busy(False, f"Ошибка: {title}")
+        messagebox.showerror(
+            title,
+            f"{detail}\n\nПроверьте IP роутера, пароль и подключение ПК к сети роутера.",
+        )
+
+    def _protected_hosts(self):
+        hosts = set()
+        for n in self.nodes + self.wizard_nodes:
+            for h in (n.get("host", ""), n.get("sni", "")):
+                if h and not core.is_ipv4(h):
+                    hosts.add(h.lower())
+        return hosts
+
+    # ---------------- WIZARD ACTIONS ----------------
+    def on_preflight(self):
+        host = self.host_var.get().strip()
+        self._set_busy(True, f"Проверяю роутер {host} (только чтение)...")
+        self._append_log(f"--- Проверка {host} ---")
+
+        def worker():
+            try:
+                res = self._client().preflight_check()
+                self.after(0, lambda: self._on_preflight_done(res))
+            except Exception as exc:
+                err_str = str(exc)
+                # При закрытом SSH / ошибке подключения дополнительно проверяем веб-интерфейс, чтобы дать точную рекомендацию!
+                if "Authentication" in type(exc).__name__ or "Authentication" in err_str:
+                    self.after(
+                        0,
+                        lambda: self._on_preflight_auth_error(host, err_str),
+                    )
+                else:
+                    probe = core.probe_router_web(host)
+                    self.after(0, lambda: self._on_preflight_no_ssh(host, err_str, probe))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_preflight_auth_error(self, host, err_str):
+        self._set_busy(False, "Неверный логин или пароль SSH.")
+        self._append_log(f"SSH auth error: {err_str}")
+        msg = (
+            f"Роутер {host} отвечает по SSH (вероятно, это OpenWrt!), но пароль не подошёл.\n\n"
+            "• Введите пароль от веб-интерфейса OpenWrt (LuCI) в поле «Пароль» сверху.\n"
+            "• Если вы ещё не задавали пароль на новом OpenWrt — оставьте поле «Пароль» пустым."
+        )
+        self.preflight_box.configure(state="normal")
+        self.preflight_box.delete("1.0", "end")
+        self.preflight_box.insert("1.0", "⚠ " + msg)
+        self.preflight_box.configure(state="disabled")
+        messagebox.showwarning("Неверный пароль", msg)
+
+    def _on_preflight_no_ssh(self, host, err_str, probe):
+        self.preflight = None
+        self._set_busy(False, probe["title"])
+        self._append_log(f"SSH недоступен ({err_str}). Веб-диагностика: {probe['kind']} — {probe['title']}")
+        full_text = f"ℹ {probe['title']}\n\n{probe['advice']}"
+        self.preflight_box.configure(state="normal")
+        self.preflight_box.delete("1.0", "end")
+        self.preflight_box.insert("1.0", full_text)
+        self.preflight_box.configure(state="disabled")
+        self._show_advice_dialog(probe)
+
+    def _show_advice_dialog(self, probe):
+        dlg = tk.Toplevel(self)
+        dlg.title("Результат проверки роутера")
+        dlg.geometry("620x360")
+        dlg.configure(bg="#F5F7FA")
+        dlg.transient(self)
+        dlg.grab_set()
+
+        ttk.Label(dlg, text=probe["title"], style="Section.TLabel", wraplength=580, padding=(14, 12, 14, 4)).pack(anchor="w")
+
+        box = tk.Text(
+            dlg, wrap="word", font=("Segoe UI", 9), bg="#FFFFFF", fg="#1E293B",
+            relief="solid", bd=1, padx=12, pady=10
+        )
+        box.insert("1.0", probe["advice"])
+        box.configure(state="disabled")
+        box.pack(fill="both", expand=True, padx=14, pady=6)
+
+        btns = ttk.Frame(dlg, padding=(14, 4, 14, 12))
+        btns.pack(fill="x")
+        if probe["kind"] in ("stock_xiaomi", "stock_other"):
+            ttk.Button(
+                btns,
+                text="Открыть список роутеров OpenWrt (toh.openwrt.org)",
+                command=lambda: webbrowser.open("https://toh.openwrt.org"),
+            ).pack(side="left")
+        elif probe["kind"] == "openwrt_no_ssh":
+            host = self.host_var.get().strip()
+            ttk.Button(
+                btns,
+                text=f"Открыть веб-панель роутера (http://{host})",
+                command=lambda: webbrowser.open(f"http://{host}"),
+            ).pack(side="left")
+        ttk.Button(btns, text="Закрыть", style="Accent.TButton", command=dlg.destroy).pack(side="right", ipadx=10)
+
+    def _on_preflight_done(self, res):
+        self.preflight = res
+        lines = []
+        for ok, txt in res["checks"]:
+            lines.append(f"{'✅' if ok else '❌'} {txt}")
+        if res["ok"]:
+            lines.append("\nИТОГ: Роутер полностью готов к безопасной установке VPN!")
+            self._append_log("Pre-flight OK: " + res["info"].get("MODEL", ""))
+            self._set_busy(False, "Проверка пройдена! Можно загружать подписку и устанавливать VPN.")
+        else:
+            lines.append("\n⛔ УСТАНОВКА ЗАБЛОКИРОВАНА:\n• " + "\n• ".join(res["blockers"]))
+            self._append_log("Pre-flight FAILED: " + "; ".join(res["blockers"]))
+            self._set_busy(False, "Роутер не прошёл проверку совместимости (см. список выше).")
+
+        self.preflight_box.configure(state="normal")
+        self.preflight_box.delete("1.0", "end")
+        self.preflight_box.insert("1.0", "\n".join(lines))
+        self.preflight_box.configure(state="disabled")
+
+    def on_wiz_check_sub(self):
+        url = self.wiz_sub_var.get().strip()
+        if not url.startswith(("http://", "https://")):
+            messagebox.showwarning("Ссылка", "Вставьте ссылку подписки, начинающуюся с https:// (или нажмите «Вставить vless://»).")
+            return
+        self._set_busy(True, "Загружаю и проверяю подписку...")
+
+        def worker():
+            try:
+                nodes = core.fetch_subscription_url(url)
+                if not nodes:
+                    raise RuntimeError("В подписке не найдено ни одного узла vless://")
+                self.after(0, lambda: self._on_wiz_nodes_ready(nodes, url))
+            except Exception as exc:
+                self.after(0, lambda: self._on_error("Не удалось загрузить подписку", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_wiz_paste_vless(self):
+        self._open_vless_paste_dialog(target="wizard")
+
+    def _on_wiz_nodes_ready(self, nodes, url=""):
+        self.wizard_nodes = nodes
+        names = ", ".join(n["name"] for n in nodes[:5])
+        if len(nodes) > 5:
+            names += f" и ещё {len(nodes) - 5}"
+        self.wiz_sub_lbl.configure(text=f"✅ Найдено локаций ({len(nodes)}): {names}")
+        self._append_log(f"Подписка OK: {len(nodes)} локаций ({names})")
+        if url:
+            self.sub_url_var.set(url)
+        self._set_busy(False, f"Подписка проверена: найдено локаций — {len(nodes)}.")
+
+    def on_install_vpn(self):
+        if not self.preflight:
+            messagebox.showwarning("Сначала проверка", "Сначала нажмите «1. Проверить роутер», чтобы убедиться в совместимости.")
+            return
+        if not self.preflight["ok"]:
+            messagebox.showerror("Несовместимый роутер", "Роутер не прошёл проверку:\n• " + "\n• ".join(self.preflight["blockers"]))
+            return
+        if not self.wizard_nodes:
+            messagebox.showwarning("Нет подписки", "Вставьте ссылку подписки VPN и нажмите «Проверить подписку» (или вставьте vless://).")
+            return
+
+        cascade_cfg = {"enabled": False}
+        if self.wiz_topo_var.get() == "cascade":
+            lan_ip = self.wiz_lan_ip_var.get().strip()
+            ssid = self.wiz_ssid_var.get().strip()
+            wkey = self.wiz_wkey_var.get()
+            if not core.is_private_ipv4(lan_ip):
+                messagebox.showwarning("Неверный IP", "Введите корректный локальный IP (например, 192.168.2.1).")
+                return
+            if not ssid:
+                messagebox.showwarning("Имя Wi-Fi", "Укажите имя новой Wi-Fi сети (например, Home_VPN).")
+                return
+            if len(wkey) < 8:
+                messagebox.showwarning("Пароль Wi-Fi", "Пароль Wi-Fi должен быть длиной не менее 8 символов.")
+                return
+            cascade_cfg = {"enabled": True, "lan_ip": lan_ip, "ssid": ssid, "wifi_key": wkey}
+
+        mode_map = {0: "selective", 1: "all_except_ru", 2: "all"}
+        routing_mode = mode_map.get(self.wiz_mode_combo.current(), "selective")
+        xhttp_override = "auto" if self.wiz_xhttp_combo.current() == 0 else "packet-up"
+
+        confirm_msg = (
+            f"Роутер: {self.preflight['info'].get('MODEL')} ({self.host_var.get()})\n"
+            f"Локаций VPN: {len(self.wizard_nodes)}\n"
+            f"Режим: {self.wiz_mode_combo.get()}\n"
+        )
+        if cascade_cfg["enabled"]:
+            confirm_msg += f"Каскад: новый IP {cascade_cfg['lan_ip']}, Wi-Fi «{cascade_cfg['ssid']}» (потребуется перезагрузка)\n"
+        confirm_msg += "\nПеред установкой будет создан бэкап настроек. Начать?"
+
+        if not messagebox.askyesno("Подтверждение установки", confirm_msg):
+            return
+
+        self._set_busy(True, "Выполняю установку VPN на роутер...")
+        self._append_log("=== НАЧАЛО УСТАНОВКИ ===")
+
+        def log_cb(msg):
+            self.after(0, lambda m=msg: self._append_log(m))
+
+        def worker():
+            try:
+                res = self._client().install_full(
+                    preflight=self.preflight,
+                    nodes=self.wizard_nodes,
+                    sub_url=self.wiz_sub_var.get(),
+                    routing_mode=routing_mode,
+                    xhttp_override=xhttp_override,
+                    cascade_cfg=cascade_cfg,
+                    log_cb=log_cb,
+                )
+                self.after(0, lambda: self._on_install_done(res, cascade_cfg))
+            except Exception as exc:
+                self.after(0, lambda: self._on_install_error(str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_install_done(self, res, cascade_cfg):
+        self._append_log("=== УСТАНОВКА ЗАВЕРШЕНА УСПЕШНО ===")
+        self._set_busy(False, "Установка завершена успешно!")
+        if res.get("reboot_needed"):
+            new_ip = cascade_cfg["lan_ip"]
+            self.host_var.set(new_ip)
+            messagebox.showinfo(
+                "Готово! Роутер перезагружается",
+                f"VPN успешно установлен и настроен!\n\n"
+                f"• Бэкап исходных настроек: {res['backup_dir']}\n"
+                f"• Роутер перезагружается на новый адрес: {new_ip}\n"
+                f"• Через ~1 минуту подключите WAN-порт (синий) к основному роутеру\n"
+                f"  и подключайтесь к Wi-Fi «{cascade_cfg['ssid']}».",
+            )
+        else:
+            messagebox.showinfo(
+                "Готово!",
+                f"VPN успешно установлен и запущен на роутере!\n\n"
+                f"• Бэкап исходных настроек: {res['backup_dir']}\n"
+                f"• Кэш DNS Windows очищен.\n"
+                f"• Перейдите во вкладку «Профиль, локация и режим» для проверки IP и выбора страны.",
+            )
+            self.on_load_all()
+
+    def _on_install_error(self, detail):
+        self._append_log(f"ОШИБКА: {detail}")
+        self._on_error("Ошибка установки", detail)
+
+    def on_uninstall_vpn(self):
+        if not messagebox.askyesno(
+            "Откатить и удалить VPN?",
+            f"Удалить Xray, список доменов и все правила VPN с роутера {self.host_var.get()}?\n\n"
+            "Настройки IP-адреса и Wi-Fi роутера при этом НЕ изменятся — роутер просто вернётся "
+            "к обычной работе без VPN.",
+        ):
+            return
+        self._set_busy(True, "Удаляю VPN и восстанавливаю исходные настройки dnsmasq/firewall...")
+        self._append_log("=== ОТКАТ / УДАЛЕНИЕ VPN ===")
+
+        def log_cb(msg):
+            self.after(0, lambda m=msg: self._append_log(m))
+
+        def worker():
+            try:
+                self._client().uninstall_vpn(log_cb=log_cb)
+                self.after(0, self._on_uninstall_done)
+            except Exception as exc:
+                self.after(0, lambda: self._on_error("Ошибка отката", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_uninstall_done(self):
+        self._append_log("=== VPN УДАЛЁН, РОУТЕР ВОССТАНОВЛЕН ===")
+        self._set_busy(False, "VPN полностью удалён с роутера.")
+        messagebox.showinfo("Откат выполнен", "Xray и все правила VPN удалены с роутера.\nРоутер снова работает в обычном режиме.")
+
+    # ---------------- LOAD ALL (MANAGER TABS) ----------------
+    def on_load_all(self):
+        self._set_busy(True, "Загружаю текущие домены и профиль VPN с роутера...")
+
+        def worker():
+            try:
+                domains, cfg, meta, mode = self._client().load_all()
+                self.after(0, lambda: self._on_loaded_all(domains, cfg, meta, mode))
+            except Exception as exc:
+                self.after(0, lambda: self._on_error("Не удалось подключиться к роутеру", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_loaded_all(self, domains, cfg, meta, mode):
+        self.domains = domains
+        self.domains_dirty = False
+        self.xray_cfg = cfg
+        self.profile_meta = meta
+        self.routing_mode = mode
+        self.mode_var.set(mode)
+        if meta.get("sub_url"):
+            self.sub_url_var.set(meta["sub_url"])
+
+        nodes, sel_tag = core.extract_nodes_from_xray_cfg(cfg, meta)
+        self.nodes = nodes
+        self.selected_location = sel_tag
+
+        if nodes and nodes[0].get("type") == "xhttp":
+            self.xhttp_combo.current(1 if nodes[0].get("mode") == "packet-up" else 0)
+
+        self._refresh_domains_listbox()
+        self._refresh_locations_tree()
+        mode_labels = {"selective": "Выборочно", "all_except_ru": "Весь зарубежный", "all": "100% весь трафик"}
+        self._set_busy(
+            False,
+            f"Подключено к {self.host_var.get()}: доменов — {len(domains)}, локаций — {len(nodes)}, режим — {mode_labels.get(mode, mode)}.",
+        )
+
+    # ---------------- DOMAINS TAB ----------------
+    def _refresh_domains_listbox(self):
+        q = self.search_var.get().strip().lower()
+        self.listbox.delete(0, "end")
+        shown = 0
+        for d in self.domains:
+            if not q or q in d:
+                self.listbox.insert("end", d)
+                shown += 1
+        mark = " *" if self.domains_dirty else ""
+        self.count_lbl.configure(text=f"Показано: {shown} / Всего: {len(self.domains)}{mark}")
+
+    def on_paste_domains(self):
+        try:
+            clip = self.clipboard_get()
+        except Exception:
+            messagebox.showinfo("Буфер пуст", "В буфере обмена нет текста.")
+            return
+        if clip.strip():
+            cur = self.add_text.get("1.0", "end").strip()
+            self.add_text.insert("end", ("\n" if cur else "") + clip.strip())
+            self.add_text.focus_set()
+
+    def on_add_domains(self):
+        raw = self.add_text.get("1.0", "end").strip()
+        if not raw:
+            messagebox.showinfo("Пусто", "Введите хотя бы один домен или ссылку.")
+            return
+        tokens = re.split(r"[\s,;]+", raw)
+        added, skipped, errors = [], [], []
+        existing = set(self.domains)
+        prot = self._protected_hosts()
+        for tok in tokens:
+            if not tok.strip():
+                continue
+            dom, err = core.normalize_domain(tok, protected_hosts=prot)
+            if err:
+                errors.append(err)
+            elif dom in existing:
+                skipped.append(dom)
+            else:
+                existing.add(dom)
+                added.append(dom)
+
+        if added:
+            self.domains = sorted(existing)
+            self.domains_dirty = True
+            self._refresh_domains_listbox()
+            self.add_text.delete("1.0", "end")
+
+        parts = []
+        if added:
+            parts.append(f"Добавлено ({len(added)}): {', '.join(added)}")
+        if skipped:
+            parts.append(f"Уже в списке ({len(skipped)}): {', '.join(skipped)}")
+        if errors:
+            parts.append("Пропущено:\n• " + "\n• ".join(errors))
+
+        if errors:
+            messagebox.showwarning("Результат добавления", "\n\n".join(parts))
+        elif added:
+            self.status_var.set(f"Добавлено: {', '.join(added)}. Нажмите «Сохранить и применить домены на роутере».")
+        elif skipped:
+            messagebox.showinfo("Уже в списке", "\n\n".join(parts))
+
+    def on_delete_domains(self):
+        sel = self.listbox.curselection()
+        if not sel:
+            messagebox.showinfo("Удаление", "Выделите один или несколько доменов слева.")
+            return
+        to_remove = {self.listbox.get(i) for i in sel}
+        if not messagebox.askyesno("Подтверждение", f"Удалить выбранные домены ({len(to_remove)} шт.)?"):
+            return
+        self.domains = [d for d in self.domains if d not in to_remove]
+        self.domains_dirty = True
+        self._refresh_domains_listbox()
+        self.status_var.set(f"Удалено: {len(to_remove)}. Нажмите «Сохранить и применить домены на роутере».")
+
+    def on_save_domains(self):
+        self._set_busy(True, "Сохраняю список доменов на роутер...")
+
+        def worker():
+            try:
+                out = self._client().save_domains_and_apply(self.domains)
+                self.after(0, lambda: self._on_saved_domains(out))
+            except Exception as exc:
+                self.after(0, lambda: self._on_error("Ошибка сохранения доменов", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_saved_domains(self, out):
+        self.domains_dirty = False
+        self._refresh_domains_listbox()
+        self._set_busy(False, f"Готово! {out} Кэш DNS на ПК очищен.")
+        messagebox.showinfo(
+            "Применено",
+            f"Список доменов сохранён!\n{out}\n\nКэш DNS Windows очищен.\n"
+            "Для уже открытых сайтов в Chrome перезапустите браузер.",
+        )
+
+    def on_check_selected(self):
+        sel = self.listbox.curselection()
+        if not sel:
+            messagebox.showinfo("Проверка", "Выделите домен в списке слева.")
+            return
+        self.check_var.set(self.listbox.get(sel[0]))
+        self.on_check_input()
+
+    def on_check_input(self):
+        dom, err = core.normalize_domain(self.check_var.get())
+        if err:
+            self.check_res_lbl.configure(text=f"Ошибка: {err}")
+            return
+        self.check_res_lbl.configure(text=f"Проверяю {dom}...")
+
+        def worker():
+            try:
+                ip = self._client().check_domain(dom)
+                if ip.startswith(("198.18.", "198.19.")):
+                    res = f"✅ {dom} → ЧЕРЕЗ VPN ({ip})"
+                elif ip:
+                    res = f"➡ {dom} → НАПРЯМУЮ ({ip})"
+                else:
+                    res = f"⚠ {dom} → нет ответа DNS"
+                self.after(0, lambda: self.check_res_lbl.configure(text=res))
+            except Exception as exc:
+                self.after(0, lambda: self.check_res_lbl.configure(text=f"Ошибка: {exc}"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ---------------- PROFILE & MODE TAB ----------------
+    def _refresh_locations_tree(self):
+        for item in self.loc_tree.get_children():
+            self.loc_tree.delete(item)
+        self.loc_tree.insert(
+            "", "end", iid="auto", values=("АВТО", "Автовыбор (самый быстрый + резерв)", f"Все узлы ({len(self.nodes)})", "leastPing")
+        )
+        for n in self.nodes:
+            proto_desc = f"{n.get('type', 'xhttp')}/{n.get('security', 'tls')}"
+            if n.get("type") == "xhttp":
+                proto_desc += f" ({n.get('mode', 'auto')})"
+            self.loc_tree.insert("", "end", iid=n["tag"], values=(n["tag"], n["name"], f"{n['host']}:{n['port']}", proto_desc))
+
+        target_iid = self.selected_location if self.loc_tree.exists(self.selected_location) else "auto"
+        self.loc_tree.selection_set(target_iid)
+        self.loc_tree.focus(target_iid)
+        loc_desc = (
+            f"Автовыбор ({len(self.nodes)} локаций)"
+            if target_iid == "auto"
+            else "Вручную: " + next((n["name"] for n in self.nodes if n["tag"] == target_iid), target_iid)
+        )
+        self.current_loc_lbl.configure(text=f"Выбрано: {loc_desc}")
+
+    def on_fetch_subscription(self):
+        url = self.sub_url_var.get().strip()
+        if not url.startswith(("http://", "https://")):
+            messagebox.showwarning("Ссылка", "Введите корректную ссылку подписки, начинающуюся с https://")
+            return
+        self._set_busy(True, "Скачиваю профиль подписки...")
+
+        def worker():
+            try:
+                nodes = core.fetch_subscription_url(url)
+                if not nodes:
+                    raise RuntimeError("В подписке не найдено ни одного узла vless://")
+                self.after(0, lambda: self._on_profile_loaded(nodes, f"Загружено локаций: {len(nodes)}"))
+            except Exception as exc:
+                self.after(0, lambda: self._on_error("Не удалось загрузить подписку", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_load_profile_file(self):
+        path = filedialog.askopenfilename(title="Выберите файл подписки (vless:// / base64)", filetypes=[("Все файлы", "*.*")])
+        if not path:
+            return
+        try:
+            raw = open(path, encoding="utf-8", errors="ignore").read()
+            if "[Interface]" in raw and "PrivateKey" in raw:
+                messagebox.showwarning(
+                    "Это файл WireGuard / AmneziaWG (.conf)",
+                    "Программа работает с подписками VLESS (Hiddify / v2rayN).\n"
+                    "Вставьте ссылку подписки в поле «Ссылка подписки» или vless:// ссылки.",
+                )
+                return
+            nodes = core.parse_profile_text(raw)
+            if not nodes:
+                messagebox.showwarning("Не найдено", "В файле не найдено ссылок vless://")
+                return
+            self._on_profile_loaded(nodes, f"Загружено из файла локаций: {len(nodes)}")
+        except Exception as exc:
+            messagebox.showerror("Ошибка чтения", str(exc))
+
+    def on_paste_vless_dialog(self):
+        self._open_vless_paste_dialog(target="profile")
+
+    def _open_vless_paste_dialog(self, target="profile"):
+        dlg = tk.Toplevel(self)
+        dlg.title("Вставить vless:// ссылки или base64-подписку")
+        dlg.geometry("560x300")
+        dlg.transient(self)
+        dlg.grab_set()
+        ttk.Label(dlg, text="Вставьте одну или несколько ссылок vless:// (или base64-строку):", padding=10).pack(anchor="w")
+        txt = tk.Text(dlg, height=10, font=("Consolas", 9), bg="#FFFFFF", fg="#0F172A", relief="solid", bd=1)
+        txt.pack(fill="both", expand=True, padx=10)
+
+        def paste_clip():
+            try:
+                txt.insert("end", self.clipboard_get())
+            except Exception:
+                pass
+
+        def ok_click():
+            nodes = core.parse_profile_text(txt.get("1.0", "end"))
+            if not nodes:
+                messagebox.showwarning("Не найдено", "Не удалось распознать ни одной ссылки vless://", parent=dlg)
+                return
+            dlg.destroy()
+            if target == "wizard":
+                self._on_wiz_nodes_ready(nodes)
+            else:
+                self._on_profile_loaded(nodes, f"Распознано локаций: {len(nodes)}")
+
+        btns = ttk.Frame(dlg, padding=10)
+        btns.pack(fill="x")
+        ttk.Button(btns, text="Вставить из буфера", command=paste_clip).pack(side="left")
+        ttk.Button(btns, text="Отмена", command=dlg.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(btns, text="Загрузить узлы", style="Accent.TButton", command=ok_click).pack(side="right")
+
+    def _on_profile_loaded(self, nodes, msg):
+        self.nodes = nodes
+        if self.selected_location != "auto" and not any(n["tag"] == self.selected_location for n in nodes):
+            self.selected_location = "auto"
+        self._refresh_locations_tree()
+        self._set_busy(False, f"{msg}. Выберите локацию и нажмите «Применить профиль и локацию».")
+
+    def on_apply_profile(self):
+        if not self.nodes:
+            messagebox.showwarning("Нет узлов", "Сначала загрузите профиль (с роутера или по ссылке подписки).")
+            return
+        sel = self.loc_tree.selection()
+        chosen_tag = sel[0] if sel else "auto"
+        self.selected_location = chosen_tag
+        mode_idx = self.xhttp_combo.current()
+        xhttp_override = "auto" if mode_idx == 0 else ("packet-up" if mode_idx == 1 else "profile")
+
+        try:
+            new_cfg = core.build_xray_config(self.xray_cfg, self.nodes, chosen_tag, xhttp_override)
+        except Exception as exc:
+            messagebox.showerror("Ошибка конфига", str(exc))
+            return
+
+        new_meta = {
+            "sub_url": self.sub_url_var.get().strip(),
+            "selected": chosen_tag,
+            "nodes": [{"tag": n["tag"], "name": n["name"], "host": n["host"]} for n in self.nodes],
+        }
+        loc_name = "Автовыбор" if chosen_tag == "auto" else next((n["name"] for n in self.nodes if n["tag"] == chosen_tag), chosen_tag)
+        self._set_busy(True, f"Проверяю и применяю локацию «{loc_name}»...")
+
+        def worker():
+            try:
+                self._client().apply_xray_profile(new_cfg, new_meta)
+                self.xray_cfg = new_cfg
+                self.profile_meta = new_meta
+                self.after(0, lambda: self._on_profile_applied(loc_name))
+            except Exception as exc:
+                self.after(0, lambda: self._on_error("Не удалось применить профиль", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_profile_applied(self, loc_name):
+        self._refresh_locations_tree()
+        self._set_busy(False, f"Применено! Локация: {loc_name}. Проверяю выходной IP...")
+        self.after(2500, self.on_check_exit_ip)
+
+    def on_check_exit_ip(self):
+        self._set_busy(True, "Проверяю выходной IP и страну через роутер...")
+        self.exit_ip_lbl.configure(text="Запрашиваю ipinfo.io...")
+
+        def worker():
+            try:
+                info = self._client().check_vpn_exit_ip()
+                txt = f"✅ IP: {info.get('ip', '?')}\nСтрана: {info.get('country', '?')} ({info.get('city', '?')})\nПровайдер: {info.get('org', '?')}"
+                self.after(0, lambda: self._on_exit_checked(txt, f"Выход VPN: {info.get('ip')} ({info.get('city')}, {info.get('country')})"))
+            except Exception as exc:
+                self.after(0, lambda: self._on_exit_checked(f"⚠ Ошибка:\n{exc}", "Не удалось проверить выходной IP"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_exit_checked(self, label_txt, status_txt):
+        self.exit_ip_lbl.configure(text=label_txt)
+        self._set_busy(False, status_txt)
+
+    def on_apply_routing_mode(self):
+        chosen = self.mode_var.get()
+        labels = {
+            "selective": "Выборочно (только список доменов)",
+            "all_except_ru": "Весь зарубежный трафик (кроме .ru / .рф)",
+            "all": "Весь трафик (100% всё через VPN)",
+        }
+        if chosen == "all":
+            ok = messagebox.askyesno(
+                "Включить «100% весь трафик через VPN»?",
+                "Весь интернет через этот роутер (включая российские сайты и обновления)\n"
+                "пойдёт через VPN.\n\nВключить этот режим?",
+            )
+            if not ok:
+                self.mode_var.set(self.routing_mode)
+                return
+
+        self._set_busy(True, f"Переключаю режим на «{labels.get(chosen, chosen)}»...")
+
+        def worker():
+            try:
+                out = self._client().save_routing_mode(chosen)
+                self.after(0, lambda: self._on_mode_applied(chosen, labels.get(chosen, chosen), out))
+            except Exception as exc:
+                self.after(0, lambda: self._on_error("Не удалось переключить режим", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_mode_applied(self, chosen, label, out):
+        self.routing_mode = chosen
+        self._set_busy(False, f"Режим переключён: {label}. Кэш DNS Windows очищен.")
+        messagebox.showinfo("Режим применён", f"Режим: {label}\n\n{out}\n\nПерезапустите Chrome для старых вкладок.")
+
+
+if __name__ == "__main__":
+    app = OpenWrtVpnMasterApp()
+    app.mainloop()

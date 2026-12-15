@@ -1,0 +1,9 @@
+build/
+dist/
+dist_pkg/
+backups/
+cache/
+__pycache__/
+*.pyc
+*.spec
+ui_prefs.json

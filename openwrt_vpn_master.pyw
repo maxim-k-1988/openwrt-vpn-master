@@ -29,7 +29,7 @@ import webbrowser
 _splash_status("Загрузка модулей сети и SSH...")
 import router_core as core
 
-APP_VERSION = "1.2.2"
+APP_VERSION = "1.2.3"
 
 WELCOME_TEXT = """Добро пожаловать в OpenWrt VPN Master!
 

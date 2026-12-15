@@ -21,7 +21,7 @@
 
 <p align="center">
   <a href="https://github.com/maxim-k-1988/openwrt-vpn-master/releases/latest/download/OpenWrt_VPN_Master.exe">
-    <img src="https://img.shields.io/static/v1?label=%E2%AC%87%20%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C%20OpenWrt_VPN_Master.exe%20(Windows%2010/11%20x64)&message=v1.2.2&color=2ea44f&style=for-the-badge" alt="Скачать OpenWrt_VPN_Master.exe">
+    <img src="https://img.shields.io/static/v1?label=%E2%AC%87%20%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C%20OpenWrt_VPN_Master.exe%20(Windows%2010/11%20x64)&message=v1.2.3&color=2ea44f&style=for-the-badge" alt="Скачать OpenWrt_VPN_Master.exe">
   </a>
 </p>
 

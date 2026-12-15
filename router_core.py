@@ -1084,25 +1084,60 @@ class RouterClient:
                 password=self.password,
                 sock=sock,
                 timeout=8,
+                banner_timeout=8,
+                auth_timeout=8,
                 look_for_keys=False,
                 allow_agent=False,
             )
+            return client
         except paramiko.AuthenticationException:
+            # Всегда закрываем client и sock, чтобы не упереться в лимит Dropbear (MAX_UNAUTH_PER_IP=5)
+            try:
+                client.close()
+            except Exception:
+                pass
+            try:
+                sock.close()
+            except Exception:
+                pass
             if self.password == "":
                 # Попытка входа без пароля (OpenWrt по умолчанию до задания пароля)
-                sock.close()
                 sock2 = socket.create_connection(
                     (self.host, 22),
                     timeout=8,
                     source_address=(src_ip, 0) if src_ip else None,
                 )
-                tr = paramiko.Transport(sock2)
-                tr.start_client(timeout=8)
-                tr.auth_none(self.user)
-                client._transport = tr
-            else:
-                raise
-        return client
+                tr = None
+                try:
+                    tr = paramiko.Transport(sock2)
+                    tr.start_client(timeout=8)
+                    tr.auth_none(self.user)
+                    client2 = paramiko.SSHClient()
+                    client2.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+                    client2._transport = tr
+                    return client2
+                except Exception:
+                    try:
+                        if tr is not None:
+                            tr.close()
+                    except Exception:
+                        pass
+                    try:
+                        sock2.close()
+                    except Exception:
+                        pass
+                    raise
+            raise
+        except Exception:
+            try:
+                client.close()
+            except Exception:
+                pass
+            try:
+                sock.close()
+            except Exception:
+                pass
+            raise
 
     def _exec(self, client, cmd: str, timeout: int = 45):
         _, stdout, stderr = client.exec_command(cmd, timeout=timeout)

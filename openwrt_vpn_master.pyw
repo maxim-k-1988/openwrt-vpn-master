@@ -13,7 +13,7 @@ import webbrowser
 
 import router_core as core
 
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 
 WELCOME_TEXT = """Добро пожаловать в OpenWrt VPN Master!
 
@@ -713,20 +713,42 @@ class OpenWrtVpnMasterApp(tk.Tk):
         def worker():
             try:
                 res = self._client().preflight_check()
-                self.after(0, lambda: self._on_preflight_done(res))
+                self.after(0, lambda r=res: self._on_preflight_done(r))
             except Exception as exc:
                 err_str = str(exc)
-                # При закрытом SSH / ошибке подключения дополнительно проверяем веб-интерфейс, чтобы дать точную рекомендацию!
-                if "Authentication" in type(exc).__name__ or "Authentication" in err_str:
-                    self.after(
-                        0,
-                        lambda: self._on_preflight_auth_error(host, err_str),
-                    )
-                else:
-                    probe = core.probe_router_web(host)
-                    self.after(0, lambda: self._on_preflight_no_ssh(host, err_str, probe))
+                err_name = type(exc).__name__
+                self._dispatch_ssh_error(host, err_name, err_str)
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _dispatch_ssh_error(self, host, err_name, err_str):
+        low = err_str.lower()
+        if "Authentication" in err_name or "Authentication" in err_str:
+            self.after(0, lambda m=err_str: self._on_preflight_auth_error(host, m))
+        elif "banner" in low or "eof" in low or "reset" in low or "closed by remote" in low:
+            self.after(0, lambda m=err_str: self._on_preflight_ssh_busy(host, m))
+        else:
+            probe = core.probe_router_web(host)
+            self.after(0, lambda m=err_str, p=probe: self._on_preflight_no_ssh(host, m, p))
+
+    def _on_preflight_ssh_busy(self, host, err_str):
+        self._set_busy(False, f"SSH-сервер на {host} временно сбросил соединение.")
+        self._append_log(f"SSH reset/banner error: {err_str}")
+        msg = (
+            f"Порт SSH (22) на роутере {host} ОТКРЫТ, но SSH-сервер роутера (Dropbear) сбросил соединение.\n\n"
+            "Обычно это происходит, если:\n"
+            "• На компьютере открыто ещё одно окно этой программы или другой SSH-клиент.\n"
+            "• Сработал встроенный лимит одновременных попыток входа на роутере (5 подключений).\n\n"
+            "Что сделать:\n"
+            "1. Закройте лишние копии программы / SSH-окна и подождите 10–15 секунд.\n"
+            "2. Нажмите «1. Проверить роутер» или «Подключиться / Обновить» ещё раз.\n\n"
+            f"Техническая деталь: {err_str}"
+        )
+        self.preflight_box.configure(state="normal")
+        self.preflight_box.delete("1.0", "end")
+        self.preflight_box.insert("1.0", "⚠ " + msg)
+        self.preflight_box.configure(state="disabled")
+        messagebox.showwarning("SSH-сервер временно занят", msg)
 
     def _on_preflight_auth_error(self, host, err_str):
         self._set_busy(False, "Неверный логин или пароль SSH.")
@@ -1115,13 +1137,7 @@ class OpenWrtVpnMasterApp(tk.Tk):
                 domains, cfg, meta, mode = self._client().load_all()
                 self.after(0, lambda d=domains, c=cfg, mt=meta, md=mode: self._on_loaded_all(d, c, mt, md))
             except Exception as exc:
-                err_msg = str(exc)
-                err_name = type(exc).__name__
-                if "Authentication" in err_name or "Authentication" in err_msg:
-                    self.after(0, lambda m=err_msg: self._on_preflight_auth_error(host, m))
-                else:
-                    probe = core.probe_router_web(host)
-                    self.after(0, lambda m=err_msg, p=probe: self._on_preflight_no_ssh(host, m, p))
+                self._dispatch_ssh_error(host, type(exc).__name__, str(exc))
 
         threading.Thread(target=worker, daemon=True).start()
 

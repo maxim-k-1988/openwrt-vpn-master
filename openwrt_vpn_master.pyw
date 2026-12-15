@@ -13,7 +13,7 @@ import webbrowser
 
 import router_core as core
 
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.1.0"
 
 WELCOME_TEXT = """Добро пожаловать в OpenWrt VPN Master!
 
@@ -119,8 +119,8 @@ class OpenWrtVpnMasterApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("OpenWrt VPN Master — Установщик и Менеджер роутера")
-        self.geometry("980x720")
-        self.minsize(880, 640)
+        self.geometry("1020x750")
+        self.minsize(920, 660)
         self.configure(bg="#F5F7FA")
 
         self.preflight = None
@@ -133,28 +133,99 @@ class OpenWrtVpnMasterApp(tk.Tk):
         self.xray_cfg = {}
         self.profile_meta = {}
         self.nodes = []
+        self.node_pings = {}
         self.selected_location = "auto"
         self.routing_mode = "selective"
+        self.router_health = {"xray_installed": False, "xray_running": False, "mem_avail_mb": 0, "mem_total_mb": 0, "model": ""}
+        self._pass_visible = False
 
         self._setup_style()
         self._build_ui()
+        self._load_saved_credentials()
         self._bind_clipboard_shortcuts()
-        self.after(150, self._maybe_show_welcome)
+        self.after(150, self._startup_sequence)
 
     def _prefs_path(self):
         return os.path.join(core.app_base_dir(), "ui_prefs.json")
 
-    def _maybe_show_welcome(self):
+    def _read_prefs(self):
         try:
             if os.path.exists(self._prefs_path()):
-                p = json.load(open(self._prefs_path(), encoding="utf-8"))
-                if p.get("hide_welcome"):
-                    return
+                with open(self._prefs_path(), encoding="utf-8") as f:
+                    data = json.load(f)
+                    if isinstance(data, dict):
+                        return data
         except Exception:
             pass
-        self.show_welcome_dialog(first_run=True)
+        return {}
 
-    def show_welcome_dialog(self, first_run=False):
+    def _write_prefs(self, updates: dict):
+        data = self._read_prefs()
+        data.update(updates)
+        try:
+            with open(self._prefs_path(), "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+        except Exception:
+            pass
+
+    def _load_saved_credentials(self):
+        prefs = self._read_prefs()
+        if prefs.get("remember_creds"):
+            self.remember_var.set(True)
+            if prefs.get("saved_host"):
+                self.host_var.set(prefs["saved_host"])
+            if prefs.get("saved_user"):
+                self.user_var.set(prefs["saved_user"])
+            enc = prefs.get("saved_pass_dpapi", "")
+            if enc:
+                try:
+                    self.pass_var.set(core.dpapi_decrypt_str(enc))
+                except Exception:
+                    pass
+
+    def _save_credentials_if_enabled(self):
+        if self.remember_var.get():
+            enc = ""
+            try:
+                enc = core.dpapi_encrypt_str(self.pass_var.get())
+            except Exception:
+                enc = ""
+            self._write_prefs(
+                {
+                    "remember_creds": True,
+                    "saved_host": self.host_var.get().strip(),
+                    "saved_user": self.user_var.get().strip() or "root",
+                    "saved_pass_dpapi": enc,
+                }
+            )
+        else:
+            self._write_prefs(
+                {
+                    "remember_creds": False,
+                    "saved_host": "",
+                    "saved_user": "",
+                    "saved_pass_dpapi": "",
+                }
+            )
+
+    def on_remember_toggle(self):
+        if not self.remember_var.get():
+            self._save_credentials_if_enabled()
+            self.status_var.set("Сохранённый пароль удалён с этого ПК.")
+
+    def _startup_sequence(self):
+        prefs = self._read_prefs()
+        if not prefs.get("hide_welcome"):
+            self.show_welcome_dialog(first_run=True, after_close=self._maybe_auto_connect)
+        else:
+            self._maybe_auto_connect()
+
+    def _maybe_auto_connect(self):
+        prefs = self._read_prefs()
+        if prefs.get("remember_creds") and self.host_var.get().strip():
+            self.on_load_all(auto_switch_tab=True)
+
+    def show_welcome_dialog(self, first_run=False, after_close=None):
         dlg = tk.Toplevel(self)
         dlg.title("Перед началом — OpenWrt VPN Master")
         dlg.geometry("700x540")
@@ -174,12 +245,10 @@ class OpenWrtVpnMasterApp(tk.Tk):
 
         def on_close():
             if first_run and dont_show.get():
-                try:
-                    with open(self._prefs_path(), "w", encoding="utf-8") as f:
-                        json.dump({"hide_welcome": True}, f)
-                except Exception:
-                    pass
+                self._write_prefs({"hide_welcome": True})
             dlg.destroy()
+            if after_close:
+                self.after(100, after_close)
 
         ttk.Button(foot, text="Понятно, начать работу", style="Accent.TButton", command=on_close).pack(side="right", ipadx=10, ipady=4)
 
@@ -200,6 +269,61 @@ class OpenWrtVpnMasterApp(tk.Tk):
 
     def show_about_dialog(self):
         messagebox.showinfo("О программе — OpenWrt VPN Master", ABOUT_TEXT)
+
+    def on_create_shortcut(self):
+        try:
+            lnk = core.create_desktop_shortcut()
+            self.status_var.set(f"Ярлык создан на Рабочем столе: {lnk}")
+            messagebox.showinfo(
+                "Ярлык создан",
+                f"Ярлык «OpenWrt VPN Master» создан на Рабочем столе:\n{lnk}\n\n"
+                "Теперь программу удобно запускать в 1 клик как обычное приложение.",
+            )
+        except Exception as exc:
+            messagebox.showerror("Не удалось создать ярлык", str(exc))
+
+    def on_check_updates(self):
+        self.status_var.set("Проверяю наличие обновлений на GitHub...")
+
+        def worker():
+            try:
+                info = core.check_github_update(APP_VERSION)
+                self.after(0, lambda i=info: self._on_update_checked(i))
+            except Exception as exc:
+                err_msg = str(exc)
+                self.after(0, lambda m=err_msg: self._on_update_error(m))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_update_checked(self, info):
+        if info["has_update"]:
+            self.status_var.set(f"Доступна новая версия v{info['latest_version']} (у вас v{APP_VERSION}).")
+            notes = info["notes"][:500] + ("..." if len(info["notes"]) > 500 else "")
+            ok = messagebox.askyesno(
+                f"Доступно обновление v{info['latest_version']}",
+                f"Вышла новая версия OpenWrt VPN Master: v{info['latest_version']} (у вас v{APP_VERSION}).\n\n"
+                f"{notes}\n\nОткрыть страницу скачивания на GitHub?",
+            )
+            if ok:
+                webbrowser.open(info["release_url"])
+        else:
+            self.status_var.set(f"Установлена самая свежая версия: v{APP_VERSION}.")
+            messagebox.showinfo(
+                "Обновлений нет",
+                f"У вас установлена актуальная версия OpenWrt VPN Master (v{APP_VERSION}).",
+            )
+
+    def _on_update_error(self, err_msg):
+        self.status_var.set("Не удалось проверить обновления на GitHub.")
+        messagebox.showwarning(
+            "Проверка обновлений",
+            f"Не удалось связаться с GitHub:\n{err_msg}\n\nПроверьте доступ в интернет.",
+        )
+
+    def _toggle_pass_visibility(self):
+        self._pass_visible = not self._pass_visible
+        self.pass_entry.configure(show="" if self._pass_visible else "•")
+        self.btn_eye.configure(text="🙈" if self._pass_visible else "👁")
 
     def on_detect_gateway(self):
         self.status_var.set("Определяю IP текущего роутера...")
@@ -280,11 +404,13 @@ class OpenWrtVpnMasterApp(tk.Tk):
         top.pack(fill="x")
         ttk.Label(top, text="OpenWrt VPN Master — Установщик и Менеджер роутера", style="Title.TLabel").pack(side="left")
         ttk.Button(top, text="О программе", command=self.show_about_dialog).pack(side="right")
-        ttk.Button(top, text="Как это работает?", command=lambda: self.show_welcome_dialog(first_run=False)).pack(side="right", padx=(0, 6))
+        ttk.Button(top, text="Как это работает?", command=lambda: self.show_welcome_dialog(first_run=False)).pack(side="right", padx=(0, 5))
+        ttk.Button(top, text="Обновления", command=self.on_check_updates).pack(side="right", padx=(0, 5))
+        ttk.Button(top, text="Ярлык на рабочий стол", command=self.on_create_shortcut).pack(side="right", padx=(0, 5))
 
-        conn_bar = ttk.Frame(self, padding=(14, 0, 14, 8))
+        conn_bar = ttk.Frame(self, padding=(14, 0, 14, 6))
         conn_bar.pack(fill="x")
-        ttk.Label(conn_bar, text="IP роутера:").pack(side="left")
+        ttk.Label(conn_bar, text="IP:").pack(side="left")
         self.host_var = tk.StringVar(value=core.detect_default_gateway())
         ttk.Entry(conn_bar, textvariable=self.host_var, width=15).pack(side="left", padx=(4, 4))
         ttk.Button(conn_bar, text="Найти IP", command=self.on_detect_gateway).pack(side="left", padx=(0, 10))
@@ -293,12 +419,42 @@ class OpenWrtVpnMasterApp(tk.Tk):
         ttk.Entry(conn_bar, textvariable=self.user_var, width=8).pack(side="left", padx=(4, 10))
         ttk.Label(conn_bar, text="Пароль:").pack(side="left")
         self.pass_var = tk.StringVar(value="")
-        pass_entry = ttk.Entry(conn_bar, textvariable=self.pass_var, width=13, show="•")
-        pass_entry.pack(side="left", padx=(4, 10))
-        pass_entry.bind("<Return>", lambda _e: self.on_load_all())
-        self.btn_connect_all = ttk.Button(conn_bar, text="Подключиться / Обновить", command=self.on_load_all)
+        self.pass_entry = ttk.Entry(conn_bar, textvariable=self.pass_var, width=14, show="•")
+        self.pass_entry.pack(side="left", padx=(4, 2))
+        self.pass_entry.bind("<Return>", lambda _e: self.on_load_all())
+        self.btn_eye = ttk.Button(conn_bar, text="👁", width=3, command=self._toggle_pass_visibility)
+        self.btn_eye.pack(side="left", padx=(0, 8))
+        self.remember_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            conn_bar,
+            text="Запомнить",
+            variable=self.remember_var,
+            command=self.on_remember_toggle,
+        ).pack(side="left", padx=(0, 10))
+        self.btn_connect_all = ttk.Button(conn_bar, text="Подключиться / Обновить", style="Accent.TButton", command=self.on_load_all)
         self.btn_connect_all.pack(side="left")
-        ttk.Label(conn_bar, text="(или пусто)", style="Hint.TLabel").pack(side="left", padx=(6, 0))
+
+        # Живая плашка статуса VPN и быстрой паузы/включения
+        health_wrap = tk.Frame(self, bg="#FFFFFF", highlightbackground="#CBD5E1", highlightthickness=1)
+        health_wrap.pack(fill="x", padx=14, pady=(0, 8))
+        self.health_lbl = tk.Label(
+            health_wrap,
+            text="⚪ Не подключено к роутеру — введите пароль и нажмите «Подключиться / Обновить» или «1. Проверить роутер»",
+            bg="#FFFFFF",
+            fg="#334155",
+            font=("Segoe UI", 9, "bold"),
+            anchor="w",
+            padx=10,
+            pady=6,
+        )
+        self.health_lbl.pack(side="left", fill="x", expand=True)
+        self.btn_toggle_vpn = ttk.Button(
+            health_wrap,
+            text="⏸ Пауза VPN",
+            command=self.on_toggle_vpn,
+            state="disabled",
+        )
+        self.btn_toggle_vpn.pack(side="right", padx=8, pady=4)
 
         self.nb = ttk.Notebook(self)
         self.nb.pack(fill="both", expand=True, padx=14, pady=(0, 8))
@@ -497,7 +653,9 @@ class OpenWrtVpnMasterApp(tk.Tk):
         left_btns = ttk.Frame(left)
         left_btns.pack(fill="x", pady=(6, 0))
         ttk.Button(left_btns, text="Удалить выбранные", command=self.on_delete_domains).pack(side="left")
-        ttk.Button(left_btns, text="Проверить выбранный", command=self.on_check_selected).pack(side="left", padx=(8, 0))
+        ttk.Button(left_btns, text="Проверить выбранный", command=self.on_check_selected).pack(side="left", padx=(6, 0))
+        ttk.Button(left_btns, text="Экспорт (.txt)", command=self.on_export_domains).pack(side="right")
+        ttk.Button(left_btns, text="Импорт (.txt)", command=self.on_import_domains).pack(side="right", padx=(0, 6))
 
         right = ttk.Frame(tab_main, width=340)
         right.pack(side="right", fill="y")
@@ -573,20 +731,28 @@ class OpenWrtVpnMasterApp(tk.Tk):
 
         left_loc = ttk.Frame(mid)
         left_loc.pack(side="left", fill="both", expand=True, padx=(0, 12))
-        ttk.Label(left_loc, text="2. Выбор локации VPN (выделите нужную строку):", style="Section.TLabel").pack(anchor="w", pady=(0, 4))
+        loc_head = ttk.Frame(left_loc)
+        loc_head.pack(fill="x", pady=(0, 4))
+        ttk.Label(loc_head, text="2. Выбор локации VPN (выделите нужную строку):", style="Section.TLabel").pack(side="left")
+        self.btn_ping_nodes = ttk.Button(loc_head, text="Замерить пинг всех стран", command=self.on_ping_nodes)
+        self.btn_ping_nodes.pack(side="right")
 
-        cols = ("mode", "name", "server", "transport")
-        self.loc_tree = ttk.Treeview(left_loc, columns=cols, show="headings", selectmode="browse", height=9)
+        tree_wrap = ttk.Frame(left_loc)
+        tree_wrap.pack(fill="both", expand=True)
+        cols = ("mode", "name", "server", "transport", "ping")
+        self.loc_tree = ttk.Treeview(tree_wrap, columns=cols, show="headings", selectmode="browse", height=9)
         self.loc_tree.heading("mode", text="Режим / ID")
         self.loc_tree.heading("name", text="Локация / Название")
         self.loc_tree.heading("server", text="Сервер")
         self.loc_tree.heading("transport", text="Протокол")
-        self.loc_tree.column("mode", width=90, anchor="w")
-        self.loc_tree.column("name", width=190, anchor="w")
-        self.loc_tree.column("server", width=165, anchor="w")
-        self.loc_tree.column("transport", width=125, anchor="w")
+        self.loc_tree.heading("ping", text="Пинг")
+        self.loc_tree.column("mode", width=85, anchor="w")
+        self.loc_tree.column("name", width=185, anchor="w")
+        self.loc_tree.column("server", width=155, anchor="w")
+        self.loc_tree.column("transport", width=115, anchor="w")
+        self.loc_tree.column("ping", width=80, anchor="center")
 
-        tsb = ttk.Scrollbar(left_loc, orient="vertical", command=self.loc_tree.yview)
+        tsb = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.loc_tree.yview)
         self.loc_tree.configure(yscrollcommand=tsb.set)
         self.loc_tree.pack(side="left", fill="both", expand=True)
         tsb.pack(side="right", fill="y")
@@ -685,9 +851,69 @@ class OpenWrtVpnMasterApp(tk.Tk):
             self.btn_apply_profile,
             self.btn_check_exit,
             self.btn_apply_mode,
+            self.btn_ping_nodes,
         ):
             btn.configure(state=state)
+        if busy:
+            self.btn_toggle_vpn.configure(state="disabled")
+        else:
+            self.btn_toggle_vpn.configure(
+                state="normal" if self.router_health.get("xray_installed") else "disabled"
+            )
         self.status_var.set(msg)
+
+    def _update_health_banner(self):
+        h = self.router_health or {}
+        mode_labels = {"selective": "Выборочно", "all_except_ru": "Весь зарубежный", "all": "100% весь трафик"}
+        mem_txt = f"  |  Свободно ОЗУ: {h.get('mem_avail_mb')} МБ" if h.get("mem_avail_mb") else ""
+        if not h.get("xray_installed"):
+            self.health_lbl.configure(
+                text=f"🔵 Подключено ({self.host_var.get()} — {h.get('model', 'OpenWrt')}): VPN ещё не установлен{mem_txt}",
+                fg="#1D4ED8",
+            )
+            self.btn_toggle_vpn.configure(text="⏸ Пауза VPN", state="disabled")
+        elif h.get("xray_running"):
+            self.health_lbl.configure(
+                text=(
+                    f"🟢 VPN работает ({self.host_var.get()})  |  "
+                    f"Режим: {mode_labels.get(self.routing_mode, self.routing_mode)} ({len(self.domains)} доменов){mem_txt}"
+                ),
+                fg="#15803D",
+            )
+            self.btn_toggle_vpn.configure(text="⏸ Пауза VPN", state="normal")
+        else:
+            self.health_lbl.configure(
+                text=f"🟠 VPN на паузе ({self.host_var.get()}): весь трафик идёт напрямую{mem_txt}",
+                fg="#B45309",
+            )
+            self.btn_toggle_vpn.configure(text="▶ Включить VPN", state="normal")
+
+    def on_toggle_vpn(self):
+        if not self.router_health.get("xray_installed"):
+            return
+        want_enable = not self.router_health.get("xray_running", False)
+        act_txt = "Включаю VPN и восстанавливаю правила маршрутизации..." if want_enable else "Ставлю VPN на паузу (весь трафик напрямую)..."
+        self._set_busy(True, act_txt)
+
+        def worker():
+            try:
+                health = self._client().set_vpn_enabled(want_enable)
+                self.after(0, lambda h=health, en=want_enable: self._on_vpn_toggled(h, en))
+            except Exception as exc:
+                err_msg = str(exc)
+                self.after(0, lambda m=err_msg: self._on_error("Не удалось переключить состояние VPN", m))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_vpn_toggled(self, health, enabled):
+        self.router_health = health
+        self._update_health_banner()
+        msg = (
+            "VPN снова включён! Кэш DNS Windows очищен."
+            if enabled
+            else "VPN поставлен на паузу (все настройки сохранены, трафик идёт напрямую)."
+        )
+        self._set_busy(False, msg)
 
     def _on_error(self, title, detail):
         self._set_busy(False, f"Ошибка: {title}")
@@ -961,7 +1187,20 @@ class OpenWrtVpnMasterApp(tk.Tk):
                 f"• Кэш DNS Windows очищен.\n"
                 f"• Перейдите во вкладку «Профиль, локация и режим» для проверки IP и выбора страны.",
             )
-            self.on_load_all()
+            self._offer_desktop_shortcut_once()
+            self.on_load_all(auto_switch_tab=True)
+
+    def _offer_desktop_shortcut_once(self):
+        try:
+            if not os.path.exists(core.desktop_shortcut_path()):
+                if messagebox.askyesno(
+                    "Создать ярлык на Рабочем столе?",
+                    "Создать ярлык «OpenWrt VPN Master» на Рабочем столе, чтобы в будущем "
+                    "в 1 клик менять страны, режимы и список доменов?",
+                ):
+                    core.create_desktop_shortcut()
+        except Exception:
+            pass
 
     def _on_install_error(self, detail):
         self._append_log(f"ОШИБКА: {detail}")
@@ -993,6 +1232,9 @@ class OpenWrtVpnMasterApp(tk.Tk):
 
     def _on_uninstall_done(self):
         self._append_log("=== VPN УДАЛЁН, РОУТЕР ВОССТАНОВЛЕН ===")
+        self.router_health["xray_installed"] = False
+        self.router_health["xray_running"] = False
+        self._update_health_banner()
         self._set_busy(False, "VPN полностью удалён с роутера.")
         messagebox.showinfo("Откат выполнен", "Xray и все правила VPN удалены с роутера.\nРоутер снова работает в обычном режиме.")
 
@@ -1128,31 +1370,39 @@ class OpenWrtVpnMasterApp(tk.Tk):
         refresh_summary()
 
     # ---------------- LOAD ALL (MANAGER TABS) ----------------
-    def on_load_all(self):
+    def on_load_all(self, auto_switch_tab=False):
         host = self.host_var.get().strip()
         self._set_busy(True, f"Подключаюсь к {host} и загружаю домены/профиль VPN...")
 
         def worker():
             try:
-                domains, cfg, meta, mode = self._client().load_all()
-                self.after(0, lambda d=domains, c=cfg, mt=meta, md=mode: self._on_loaded_all(d, c, mt, md))
+                domains, cfg, meta, mode, health = self._client().load_all()
+                self.after(
+                    0,
+                    lambda d=domains, c=cfg, mt=meta, md=mode, hl=health, sw=auto_switch_tab: self._on_loaded_all(
+                        d, c, mt, md, hl, sw
+                    ),
+                )
             except Exception as exc:
                 self._dispatch_ssh_error(host, type(exc).__name__, str(exc))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_loaded_all(self, domains, cfg, meta, mode):
+    def _on_loaded_all(self, domains, cfg, meta, mode, health, auto_switch_tab=False):
+        self._save_credentials_if_enabled()
         self.domains = domains
         self.domains_dirty = False
         self.xray_cfg = cfg
         self.profile_meta = meta
         self.routing_mode = mode
+        self.router_health = health or {}
         self.mode_var.set(mode)
         if meta.get("sub_url"):
             self.sub_url_var.set(meta["sub_url"])
 
         nodes, sel_tag = core.extract_nodes_from_xray_cfg(cfg, meta)
         self.nodes = nodes
+        self.node_pings = {}
         self.selected_location = sel_tag
 
         if nodes and nodes[0].get("type") == "xhttp":
@@ -1160,6 +1410,11 @@ class OpenWrtVpnMasterApp(tk.Tk):
 
         self._refresh_domains_listbox()
         self._refresh_locations_tree()
+        self._update_health_banner()
+
+        if auto_switch_tab and (self.router_health.get("xray_installed") or nodes):
+            self.nb.select(2)  # Сразу открываем «Профиль, локация и режим»
+
         mode_labels = {"selective": "Выборочно", "all_except_ru": "Весь зарубежный", "all": "100% весь трафик"}
         if not domains and not nodes:
             status_txt = (
@@ -1272,11 +1527,74 @@ class OpenWrtVpnMasterApp(tk.Tk):
     def _on_saved_domains(self, out):
         self.domains_dirty = False
         self._refresh_domains_listbox()
+        self._update_health_banner()
         self._set_busy(False, f"Готово! {out} Кэш DNS на ПК очищен.")
         messagebox.showinfo(
             "Применено",
             f"Список доменов сохранён!\n{out}\n\nКэш DNS Windows очищен.\n"
             "Для уже открытых сайтов в Chrome перезапустите браузер.",
+        )
+
+    def on_export_domains(self):
+        if not self.domains:
+            messagebox.showinfo("Список пуст", "Сначала загрузите или добавьте домены.")
+            return
+        path = filedialog.asksaveasfilename(
+            title="Сохранить список доменов VPN",
+            defaultextension=".txt",
+            initialfile="vpn_domains.txt",
+            filetypes=[("Текстовый файл", "*.txt"), ("Все файлы", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("# Список доменов OpenWrt VPN Master\n")
+                for d in sorted(set(self.domains)):
+                    f.write(d + "\n")
+            self.status_var.set(f"Экспортировано доменов ({len(self.domains)}) в {path}")
+            messagebox.showinfo("Экспорт выполнен", f"Сохранено {len(self.domains)} доменов в файл:\n{path}")
+        except Exception as exc:
+            messagebox.showerror("Ошибка экспорта", str(exc))
+
+    def on_import_domains(self):
+        path = filedialog.askopenfilename(
+            title="Выберите файл со списком доменов (.txt)",
+            filetypes=[("Текстовые файлы", "*.txt"), ("Все файлы", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            raw = open(path, encoding="utf-8", errors="ignore").read()
+        except Exception as exc:
+            messagebox.showerror("Ошибка чтения", str(exc))
+            return
+        existing = set(self.domains)
+        prot = self._protected_hosts()
+        added = 0
+        for line in raw.splitlines():
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            for tok in re.split(r"[\s,;]+", s):
+                if not tok:
+                    continue
+                dom, err = core.normalize_domain(tok, protected_hosts=prot)
+                if not err and dom not in existing:
+                    existing.add(dom)
+                    added += 1
+        self.domains = sorted(existing)
+        if added > 0:
+            self.domains_dirty = True
+        self._refresh_domains_listbox()
+        self.status_var.set(
+            f"Импортировано новых доменов: {added} (всего {len(self.domains)}). "
+            "Нажмите «Сохранить и применить домены на роутере»."
+        )
+        messagebox.showinfo(
+            "Импорт завершён",
+            f"Добавлено новых доменов: {added}\nВсего в списке: {len(self.domains)}\n\n"
+            "Не забудьте нажать «Сохранить и применить домены на роутере».",
         )
 
     def on_check_selected(self):
@@ -1314,14 +1632,35 @@ class OpenWrtVpnMasterApp(tk.Tk):
     def _refresh_locations_tree(self):
         for item in self.loc_tree.get_children():
             self.loc_tree.delete(item)
+        best_ms = None
+        valid_pings = [v for v in self.node_pings.values() if isinstance(v, (int, float))]
+        if valid_pings:
+            best_ms = min(valid_pings)
+        auto_ping = f"от {int(round(best_ms))} мс" if best_ms is not None else "—"
         self.loc_tree.insert(
-            "", "end", iid="auto", values=("АВТО", "Автовыбор (самый быстрый + резерв)", f"Все узлы ({len(self.nodes)})", "leastPing")
+            "",
+            "end",
+            iid="auto",
+            values=("АВТО", "Автовыбор (самый быстрый + резерв)", f"Все узлы ({len(self.nodes)})", "leastPing", auto_ping),
         )
         for n in self.nodes:
             proto_desc = f"{n.get('type', 'xhttp')}/{n.get('security', 'tls')}"
             if n.get("type") == "xhttp":
                 proto_desc += f" ({n.get('mode', 'auto')})"
-            self.loc_tree.insert("", "end", iid=n["tag"], values=(n["tag"], n["name"], f"{n['host']}:{n['port']}", proto_desc))
+            p = self.node_pings.get(n["tag"])
+            if isinstance(p, (int, float)):
+                mark = "⚡ " if best_ms is not None and p == best_ms else ""
+                ping_txt = f"{mark}{int(round(p))} мс"
+            elif n["tag"] in self.node_pings:
+                ping_txt = "нет ответа"
+            else:
+                ping_txt = "—"
+            self.loc_tree.insert(
+                "",
+                "end",
+                iid=n["tag"],
+                values=(n["tag"], n["name"], f"{n['host']}:{n['port']}", proto_desc, ping_txt),
+            )
 
         target_iid = self.selected_location if self.loc_tree.exists(self.selected_location) else "auto"
         self.loc_tree.selection_set(target_iid)
@@ -1332,6 +1671,33 @@ class OpenWrtVpnMasterApp(tk.Tk):
             else "Вручную: " + next((n["name"] for n in self.nodes if n["tag"] == target_iid), target_iid)
         )
         self.current_loc_lbl.configure(text=f"Выбрано: {loc_desc}")
+
+    def on_ping_nodes(self):
+        if not self.nodes:
+            messagebox.showinfo("Нет локаций", "Сначала подключитесь к роутеру или загрузите подписку.")
+            return
+        self._set_busy(True, f"Измеряю реальный пинг с роутера до {len(self.nodes)} локаций...")
+
+        def worker():
+            try:
+                res = self._client().ping_nodes(self.nodes)
+                self.after(0, lambda r=res: self._on_ping_done(r))
+            except Exception as exc:
+                err_msg = str(exc)
+                self.after(0, lambda m=err_msg: self._on_error("Не удалось замерить пинг", m))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_ping_done(self, res):
+        self.node_pings = res
+        self._refresh_locations_tree()
+        valid = [(tag, ms) for tag, ms in res.items() if isinstance(ms, (int, float))]
+        if valid:
+            best_tag, best_ms = min(valid, key=lambda x: x[1])
+            best_name = next((n["name"] for n in self.nodes if n["tag"] == best_tag), best_tag)
+            self._set_busy(False, f"Пинг измерен! Самая быстрая локация: {best_name} ({int(round(best_ms))} мс).")
+        else:
+            self._set_busy(False, "Пинг измерен (серверы не отвечают на ICMP-пинг — это не мешает работе VLESS).")
 
     def on_fetch_subscription(self):
         url = self.sub_url_var.get().strip()
@@ -1411,6 +1777,7 @@ class OpenWrtVpnMasterApp(tk.Tk):
 
     def _on_profile_loaded(self, nodes, msg):
         self.nodes = nodes
+        self.node_pings = {}
         if self.selected_location != "auto" and not any(n["tag"] == self.selected_location for n in nodes):
             self.selected_location = "auto"
         self._refresh_locations_tree()
@@ -1509,6 +1876,7 @@ class OpenWrtVpnMasterApp(tk.Tk):
 
     def _on_mode_applied(self, chosen, label, out):
         self.routing_mode = chosen
+        self._update_health_banner()
         self._set_busy(False, f"Режим переключён: {label}. Кэш DNS Windows очищен.")
         messagebox.showinfo("Режим применён", f"Режим: {label}\n\n{out}\n\nПерезапустите Chrome для старых вкладок.")
 

@@ -5,6 +5,8 @@
 """
 
 import base64
+import ctypes
+import ctypes.wintypes
 import datetime
 import gzip
 import io
@@ -20,6 +22,9 @@ import urllib.parse
 import urllib.request
 
 import paramiko
+
+
+GITHUB_REPO = "maxim-k-1988/openwrt-vpn-master"
 
 
 REMOTE_DOMAINS_FILE = "/etc/vpn-custom-domains.txt"
@@ -1550,9 +1555,105 @@ start_service() {{
             _, mode, _ = self._exec(client, f"cat '{REMOTE_MODE_FILE}' 2>/dev/null || echo selective")
             if mode not in ("selective", "all_except_ru", "all"):
                 mode = "selective"
-            return domains, cfg, meta, mode
+            health = self._read_health_on_client(client)
+            return domains, cfg, meta, mode, health
         finally:
             client.close()
+
+    def _read_health_on_client(self, client):
+        cmd = (
+            f"echo XRAY_BIN=$([ -x '{REMOTE_XRAY_BIN}' ] && echo 1 || echo 0); "
+            "echo XRAY_PID=$(pidof xray 2>/dev/null || true); "
+            "awk '/MemTotal|MemAvailable|MemFree/{gsub(/:/,\"\",$1); print $1\"=\"$2}' /proc/meminfo; "
+            "echo MODEL=$(cat /tmp/sysinfo/model 2>/dev/null || echo OpenWrt)"
+        )
+        _, out, _ = self._exec(client, cmd)
+        kv = {}
+        for line in out.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                kv[k.strip()] = v.strip()
+        mem_avail_kb = int(kv.get("MemAvailable") or kv.get("MemFree") or 0)
+        mem_total_kb = int(kv.get("MemTotal") or 0)
+        return {
+            "xray_installed": kv.get("XRAY_BIN") == "1",
+            "xray_running": bool(kv.get("XRAY_PID")),
+            "mem_avail_mb": round(mem_avail_kb / 1024.0, 1) if mem_avail_kb else 0,
+            "mem_total_mb": round(mem_total_kb / 1024.0, 1) if mem_total_kb else 0,
+            "model": kv.get("MODEL", "OpenWrt"),
+        }
+
+    def set_vpn_enabled(self, enabled: bool):
+        """Безопасная пауза / включение VPN без удаления конфигов и списка доменов."""
+        client = self._connect()
+        try:
+            if enabled:
+                cmd = (
+                    f"'{REMOTE_XRAY_INIT}' start 2>/dev/null || '{REMOTE_XRAY_INIT}' restart; "
+                    f"'{REMOTE_APPLY_SCRIPT}'; "
+                    "sleep 1; echo RESUME_OK"
+                )
+            else:
+                cmd = (
+                    f"'{REMOTE_XRAY_INIT}' stop 2>/dev/null || true; "
+                    f": > '{REMOTE_DNSMASQ_FILE}'; "
+                    f": > '{REMOTE_NFT_FILE}'; "
+                    "/etc/init.d/dnsmasq restart; "
+                    "/etc/init.d/firewall restart; "
+                    "echo PAUSE_OK"
+                )
+            rc, out, err = self._exec(client, cmd)
+            if rc != 0:
+                raise RuntimeError(f"Ошибка переключения VPN (код {rc}): {err or out}")
+            flush_windows_dns()
+            health = self._read_health_on_client(client)
+            return health
+        finally:
+            client.close()
+
+    def ping_nodes(self, nodes: list):
+        """Параллельно измеряет ping (мс) с роутера до всех уникальных хостов из списка узлов."""
+        uniq_hosts = sorted({n["host"].strip() for n in nodes if n.get("host", "").strip()})
+        if not uniq_hosts:
+            return {}
+        # Безопасная проверка имён хостов перед передачей в sh
+        safe_hosts = [h for h in uniq_hosts if re.match(r"^[A-Za-z0-9._-]+$", h)]
+        if not safe_hosts:
+            return {}
+
+        lines = ["rm -rf /tmp/vpn_ping_res && mkdir -p /tmp/vpn_ping_res"]
+        for idx, h in enumerate(safe_hosts):
+            lines.append(
+                f"(line=$(ping -c 2 -W 2 '{h}' 2>/dev/null | grep -E 'round-trip|rtt' | tail -n 1); "
+                f"echo '{h}|'\"$line\" > /tmp/vpn_ping_res/{idx}) &"
+            )
+        lines.append("wait; cat /tmp/vpn_ping_res/* 2>/dev/null; rm -rf /tmp/vpn_ping_res")
+        script = "\n".join(lines)
+
+        client = self._connect()
+        try:
+            _, out, _ = self._exec(client, script, timeout=20)
+        finally:
+            client.close()
+
+        host_ms = {}
+        for line in out.splitlines():
+            if "|" in line:
+                h, raw_stat = line.split("|", 1)
+                h = h.strip()
+                m = re.search(r"=\s*[\d.]+/([\d.]+)/", raw_stat)
+                if m:
+                    try:
+                        host_ms[h] = round(float(m.group(1)), 1)
+                    except Exception:
+                        host_ms[h] = None
+                else:
+                    host_ms[h] = None
+
+        result = {}
+        for n in nodes:
+            result[n["tag"]] = host_ms.get(n.get("host", "").strip())
+        return result
 
     def save_domains_and_apply(self, domains):
         content = (
@@ -1637,3 +1738,157 @@ start_service() {{
             raise RuntimeError(raw or "Нет ответа от ipinfo.io через VPN")
         finally:
             client.close()
+
+
+# ---------------- WINDOWS DPAPI (ENCRYPTED SAVED PASSWORD) ----------------
+class _DATA_BLOB(ctypes.Structure):
+    _fields_ = [("cbData", ctypes.wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+
+def dpapi_encrypt_str(plain: str) -> str:
+    """Шифрует строку встроенным Windows DPAPI (привязка к текущему профилю Windows)."""
+    if not plain:
+        return ""
+    raw = plain.encode("utf-8")
+    if os.name != "nt":
+        return base64.b64encode(raw).decode("ascii")
+    crypt32 = ctypes.windll.crypt32
+    kernel32 = ctypes.windll.kernel32
+    buf = ctypes.create_string_buffer(raw, len(raw))
+    in_blob = _DATA_BLOB(len(raw), buf)
+    out_blob = _DATA_BLOB()
+    if not crypt32.CryptProtectData(
+        ctypes.byref(in_blob), "OpenWrtVPNMaster", None, None, None, 0, ctypes.byref(out_blob)
+    ):
+        raise OSError("CryptProtectData failed")
+    try:
+        enc = ctypes.string_at(out_blob.pbData, out_blob.cbData)
+        return base64.b64encode(enc).decode("ascii")
+    finally:
+        kernel32.LocalFree(out_blob.pbData)
+
+
+def dpapi_decrypt_str(b64: str) -> str:
+    """Расшифровывает строку, зашифрованную dpapi_encrypt_str на этом ПК."""
+    if not b64:
+        return ""
+    raw = base64.b64decode(b64.encode("ascii"))
+    if os.name != "nt":
+        return raw.decode("utf-8", "ignore")
+    crypt32 = ctypes.windll.crypt32
+    kernel32 = ctypes.windll.kernel32
+    buf = ctypes.create_string_buffer(raw, len(raw))
+    in_blob = _DATA_BLOB(len(raw), buf)
+    out_blob = _DATA_BLOB()
+    if not crypt32.CryptUnprotectData(
+        ctypes.byref(in_blob), None, None, None, None, 0, ctypes.byref(out_blob)
+    ):
+        return ""
+    try:
+        dec = ctypes.string_at(out_blob.pbData, out_blob.cbData)
+        return dec.decode("utf-8", "ignore")
+    finally:
+        kernel32.LocalFree(out_blob.pbData)
+
+
+# ---------------- DESKTOP SHORTCUT (WINDOWS) ----------------
+def _windows_desktop_dir() -> str:
+    if os.name == "nt":
+        try:
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            r = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", "[Environment]::GetFolderPath('Desktop')"],
+                capture_output=True,
+                timeout=6,
+                startupinfo=si,
+            )
+            p = r.stdout.decode("utf-8", errors="ignore").strip()
+            if p and os.path.isdir(p):
+                return p
+        except Exception:
+            pass
+    return os.path.join(os.path.expanduser("~"), "Desktop")
+
+
+def desktop_shortcut_path() -> str:
+    return os.path.join(_windows_desktop_dir(), "OpenWrt VPN Master.lnk")
+
+
+def create_desktop_shortcut() -> str:
+    """Создаёт ярлык OpenWrt VPN Master.lnk на Рабочем столе Windows."""
+    lnk_path = desktop_shortcut_path()
+    if getattr(sys, "frozen", False):
+        target = sys.executable
+        args = ""
+        workdir = os.path.dirname(sys.executable)
+    else:
+        pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+        target = pyw if os.path.exists(pyw) else sys.executable
+        script_path = os.path.join(app_base_dir(), "openwrt_vpn_master.pyw")
+        args = f'"{script_path}"'
+        workdir = app_base_dir()
+
+    def _ps_esc(s: str) -> str:
+        return s.replace("'", "''")
+
+    ps_script = (
+        "$ws = New-Object -ComObject WScript.Shell; "
+        f"$sc = $ws.CreateShortcut('{_ps_esc(lnk_path)}'); "
+        f"$sc.TargetPath = '{_ps_esc(target)}'; "
+        f"$sc.Arguments = '{_ps_esc(args)}'; "
+        f"$sc.WorkingDirectory = '{_ps_esc(workdir)}'; "
+        "$sc.Description = 'OpenWrt VPN Master — безопасная настройка и управление VPN на роутере'; "
+        "$sc.Save()"
+    )
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    r = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+        capture_output=True,
+        timeout=10,
+        startupinfo=si,
+    )
+    if r.returncode != 0 or not os.path.exists(lnk_path):
+        err = r.stderr.decode("utf-8", errors="ignore").strip()
+        raise RuntimeError(err or "Не удалось создать ярлык на Рабочем столе.")
+    return lnk_path
+
+
+# ---------------- GITHUB UPDATE CHECK ----------------
+def _parse_semver(v: str):
+    nums = [int(x) for x in re.findall(r"\d+", v or "")]
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums[:3])
+
+
+def check_github_update(current_version: str) -> dict:
+    """Проверяет наличие нового релиза в GitHub Releases."""
+    url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": f"OpenWrtVPNMaster/{current_version}",
+            "Accept": "application/vnd.github+json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        data = json.loads(resp.read().decode("utf-8", "ignore"))
+    tag = (data.get("tag_name") or "").strip()
+    latest_ver = tag.lstrip("vV")
+    has_update = _parse_semver(latest_ver) > _parse_semver(current_version)
+    download_url = f"https://github.com/{GITHUB_REPO}/releases/latest/download/OpenWrt_VPN_Master.exe"
+    for a in data.get("assets") or []:
+        if (a.get("name") or "").lower().endswith(".exe"):
+            download_url = a.get("browser_download_url") or download_url
+            break
+    return {
+        "has_update": has_update,
+        "current_version": current_version,
+        "latest_version": latest_ver or current_version,
+        "tag": tag,
+        "release_url": data.get("html_url") or f"https://github.com/{GITHUB_REPO}/releases/latest",
+        "download_url": download_url,
+        "notes": (data.get("body") or "").strip(),
+    }
